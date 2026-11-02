@@ -261,7 +261,15 @@ impl Serial {
                     interrupt_result?;
                 }
             }
-            IER => self.interrupt_enable = v & IER_FIFO_BITS,
+            IER => {
+                let thr_was_enabled = self.is_thr_intr_enabled();
+                self.interrupt_enable = v & IER_FIFO_BITS;
+                if !self.is_thr_intr_enabled() {
+                    self.del_intr_bit(IIR_THR_BIT);
+                } else if !thr_was_enabled {
+                    self.thr_empty()?;
+                }
+            }
             LCR => self.line_control = v,
             MCR => self.modem_control = v,
             SCR => self.scratch = v,
@@ -346,7 +354,7 @@ mod tests {
     use std::sync::Mutex;
 
     use vm_device::interrupt::{InterruptIndex, InterruptSourceConfig};
-    use vmm_sys_util::eventfd::EventFd;
+    use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
     use super::*;
 
@@ -488,12 +496,30 @@ mod tests {
         serial.write(0, IER as u64, &[IER_THR_BIT]);
         serial.write(0, DATA as u64, b"a");
 
-        assert_eq!(intr_evt.read().unwrap(), 2);
+        // One from above, one for enabling the interrupt, one for the byte.
+        assert_eq!(intr_evt.read().unwrap(), 3);
         let mut data = [0u8];
         serial.read(0, IER as u64, &mut data[..]);
         assert_eq!(data[0] & IER_FIFO_BITS, IER_THR_BIT);
         serial.read(0, IIR as u64, &mut data[..]);
         assert_ne!(data[0] & IIR_THR_BIT, 0);
+    }
+
+    #[test]
+    fn serial_thr_raised_when_enabled() {
+        let intr_evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        let mut serial = Serial::new_sink(
+            String::from(SERIAL_NAME),
+            Arc::new(TestInterrupt::new(intr_evt.try_clone().unwrap())),
+            None,
+        );
+
+        // The transmitter is empty, so enabling the THR interrupt raises it.
+        serial.write(0, IER as u64, &[IER_THR_BIT]);
+        assert_eq!(intr_evt.read().unwrap_or(0), 1);
+        let mut data = [0u8];
+        serial.read(0, IIR as u64, &mut data[..]);
+        assert_eq!(data[0] & !IIR_FIFO_BITS, IIR_THR_BIT);
     }
 
     #[test]
@@ -511,7 +537,8 @@ mod tests {
 
         assert!(serial.handle_write(DATA, b'a').is_err());
 
-        assert_eq!(intr_evt.read().unwrap(), 2);
+        // One from above, one for enabling the interrupt, one for the byte.
+        assert_eq!(intr_evt.read().unwrap(), 3);
         let mut data = [0u8];
         serial.read(0, IIR as u64, &mut data[..]);
         assert_ne!(data[0] & IIR_THR_BIT, 0);
