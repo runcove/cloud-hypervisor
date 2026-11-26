@@ -174,6 +174,8 @@ enum Error {
     VmmThread(#[source] vmm::Error),
     #[error("Error parsing --api-socket")]
     ParsingApiSocket(#[source] num::ParseIntError),
+    #[error("Invalid --umask")]
+    Umask(#[source] UmaskError),
     #[error("Error parsing --event-monitor")]
     ParsingEventMonitor(#[source] option_parser::OptionParserError),
     #[cfg(feature = "dbus_api")]
@@ -206,6 +208,100 @@ enum Error {
     CreateLandlock(#[source] LandlockError),
     #[error("Failed to apply Landlock")]
     ApplyLandlock(#[source] LandlockError),
+}
+
+/// The umask in force from the start of `main()`, and the one used when
+/// `--umask` is absent.
+const DEFAULT_UMASK: libc::mode_t = 0o077;
+
+/// Bits every umask must mask, so that nothing created is accessible to others.
+const OTHERS_BITS: libc::mode_t = 0o007;
+
+#[derive(Error, Debug, PartialEq, Eq)]
+enum UmaskError {
+    #[error("Value {0:?} is not an octal number up to 0o777")]
+    NotOctal(String),
+    #[error("Mask {0:#05o} leaves access for others open, it must mask all of 0o007")]
+    OthersNotMasked(libc::mode_t),
+    #[error("Effective gid {egid} differs from effective uid {euid}, the group is not private")]
+    GroupNotPrivate {
+        egid: libc::gid_t,
+        euid: libc::uid_t,
+    },
+}
+
+/// Parses `--umask`: octal digits with an optional `0o` prefix, at most 0o777.
+fn parse_umask(value: &str) -> Result<libc::mode_t, UmaskError> {
+    let not_octal = || UmaskError::NotOctal(value.to_string());
+    let digits = value.strip_prefix("0o").unwrap_or(value);
+    // from_str_radix() would also accept a leading sign.
+    if digits.is_empty() || !digits.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err(not_octal());
+    }
+    // Too many digits overflow and are refused like a value above 0o777.
+    let mask = libc::mode_t::from_str_radix(digits, 8).map_err(|_| not_octal())?;
+    if mask > 0o777 {
+        return Err(not_octal());
+    }
+    Ok(mask)
+}
+
+/// Compares the effective gid with the effective uid, and nothing else.
+///
+/// This is a cheap guard against the usual mistake, running as a user whose
+/// primary group is shared (such as `users`). It does not prove that the
+/// group is private: it only compares two numbers, and a process whose gid
+/// equals its uid may still share that gid with others. It does not decide
+/// which group a new inode gets either: that is the creating process's
+/// effective gid, or the parent directory's group when that directory is
+/// setgid.
+///
+/// What makes `--umask` safe is a condition on the caller that this function
+/// cannot check:
+/// - the gid Cloud Hypervisor runs with is held by no other principal;
+/// - no path Cloud Hypervisor creates sits in a setgid directory. A socket
+///   bound in a setgid directory takes that directory's group, so under 0007
+///   it would be 0770 for every member of that group.
+///
+/// The real ids are not checked: file creation uses the fs ids, which follow
+/// the effective ids.
+///
+/// An explicit `--umask 077` is refused when the group is not private, though
+/// it is no wider than the default. That is known and harmless: a caller that
+/// wants 077 omits the flag.
+fn require_private_group(egid: libc::gid_t, euid: libc::uid_t) -> Result<(), UmaskError> {
+    if egid == euid {
+        Ok(())
+    } else {
+        Err(UmaskError::GroupNotPrivate { egid, euid })
+    }
+}
+
+/// The umask to run with: `DEFAULT_UMASK` when `--umask` is absent, else the
+/// flag's value, which must mask all of `OTHERS_BITS` and is accepted only
+/// with a private group. A refusal is an error, never a fall back to the
+/// default.
+fn resolve_umask(
+    value: Option<&str>,
+    egid: libc::gid_t,
+    euid: libc::uid_t,
+) -> Result<libc::mode_t, UmaskError> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_UMASK);
+    };
+    let mask = parse_umask(value)?;
+    if mask & OTHERS_BITS != OTHERS_BITS {
+        return Err(UmaskError::OthersNotMasked(mask));
+    }
+    require_private_group(egid, euid)?;
+    Ok(mask)
+}
+
+/// `resolve_umask()` with this process's effective gid and uid.
+fn process_umask(value: Option<&str>) -> Result<libc::mode_t, UmaskError> {
+    // SAFETY: trivially safe
+    let (egid, euid) = unsafe { (libc::getegid(), libc::geteuid()) };
+    resolve_umask(value, egid, euid)
 }
 
 #[derive(Error, Debug)]
@@ -593,6 +689,12 @@ struct Cli {
         group = "vm-config",
     )]
     tpm: Option<String>,
+    #[arg(
+        long,
+        help = "Set the umask, octal (default 077); refused unless it masks all of 007 and the effective gid equals the effective uid",
+        group = "vmm-config"
+    )]
+    umask: Option<String>,
     #[arg(
         long,
         help = UserDeviceConfig::SYNTAX,
@@ -1142,8 +1244,28 @@ fn main() {
 
     // Ensure all created files (.e.g sockets) are only accessible by this user
     // SAFETY: trivially safe
-    let _ = unsafe { libc::umask(0o077) };
+    let _ = unsafe { libc::umask(DEFAULT_UMASK) };
     let cmd_arguments = Cli::parse();
+
+    // The flag can only be read after parsing. Parsing only reads the
+    // arguments: nothing between the umask call above and here creates a
+    // file, socket or thread, so the flag applies before anything does.
+    if let Some(value) = cmd_arguments.umask.as_deref() {
+        match process_umask(Some(value)) {
+            Ok(mask) => {
+                // SAFETY: trivially safe
+                let _ = unsafe { libc::umask(mask) };
+            }
+            Err(error) => {
+                cloud_hypervisor::cli_print_error_chain(
+                    &Error::Umask(error),
+                    "Cloud Hypervisor",
+                    |_, _, _| None,
+                );
+                process::exit(1);
+            }
+        }
+    }
 
     if cmd_arguments.version {
         println!("{} {}", env!("CARGO_BIN_NAME"), env!("BUILD_VERSION"));
@@ -1198,7 +1320,10 @@ mod tests {
     };
 
     use crate::test_util::assert_args_sorted;
-    use crate::{Cli, GuestResetAction, GuestShutdownAction, SeccompSiginfo};
+    use crate::{
+        Cli, DEFAULT_UMASK, GuestResetAction, GuestShutdownAction, SeccompSiginfo, UmaskError,
+        process_umask, require_private_group, resolve_umask,
+    };
 
     #[test]
     fn clap_cli_definition_is_valid() {
@@ -1349,6 +1474,176 @@ mod tests {
             Cli::try_parse_from(["cloud-hypervisor", "--api-socket", "/tmp/api", "--landlock"])
                 .unwrap();
         assert!(cmd_arguments.landlock);
+    }
+
+    // A private group: effective gid equals effective uid.
+    const UID: libc::uid_t = 1000;
+
+    fn umask_from_args(options: &[&str]) -> Result<libc::mode_t, UmaskError> {
+        let mut args = vec!["cloud-hypervisor", "--api-socket", "/tmp/api.sock"];
+        args.extend(options);
+        let cmd_arguments = Cli::try_parse_from(&args).unwrap();
+        resolve_umask(cmd_arguments.umask.as_deref(), UID, UID)
+    }
+
+    #[test]
+    fn test_umask_absent() {
+        assert_eq!(umask_from_args(&[]), Ok(0o077));
+        assert_eq!(DEFAULT_UMASK, 0o077);
+        // Absent, the group is not looked at.
+        assert_eq!(resolve_umask(None, UID + 1, UID), Ok(0o077));
+    }
+
+    #[test]
+    fn test_umask_accepted() {
+        for (value, expected) in [
+            ("0007", 0o007),
+            ("007", 0o007),
+            ("7", 0o007),
+            ("0o007", 0o007),
+            ("0o7", 0o007),
+            ("0027", 0o027),
+            ("077", 0o077),
+            ("0777", 0o777),
+            ("0000000007", 0o007),
+        ] {
+            assert_eq!(
+                umask_from_args(&["--umask", value]),
+                Ok(expected),
+                "value: {value}"
+            );
+        }
+        assert_eq!(umask_from_args(&["--umask=0007"]), Ok(0o007));
+    }
+
+    #[test]
+    fn test_umask_others_not_masked() {
+        for (value, mask) in [
+            ("0002", 0o002),
+            ("0005", 0o005),
+            ("0", 0o000),
+            ("0o0", 0o000),
+        ] {
+            assert_eq!(
+                umask_from_args(&["--umask", value]),
+                Err(UmaskError::OthersNotMasked(mask)),
+                "value: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_umask_not_octal() {
+        for value in [
+            "8",
+            "0008",
+            "0o8",
+            "abc",
+            "0x7",
+            "0b111",
+            "-7",
+            "+7",
+            "",
+            "0o",
+            "0O007",
+            "07 ",
+            " 07",
+            "0.7",
+            "1000",
+            "0o1000",
+            "7777",
+            "77777777777",
+            "99999999999999999999",
+        ] {
+            // The "=" form lets a value that starts with "-" through clap.
+            assert_eq!(
+                umask_from_args(&[&format!("--umask={value}")]),
+                Err(UmaskError::NotOctal(value.to_string())),
+                "value: {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_umask_requires_value() {
+        use clap::error::ErrorKind;
+
+        let error = Cli::try_parse_from(["cloud-hypervisor", "--api-socket", "/tmp/a", "--umask"])
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn test_umask_repeated_flag_is_rejected() {
+        use clap::error::ErrorKind;
+
+        let repeated: [&[&str]; 2] = [
+            &["--umask", "0007", "--umask", "0027"],
+            &["--umask=0007", "--umask=0007"],
+        ];
+        for options in repeated {
+            let mut args = vec!["cloud-hypervisor", "--api-socket", "/tmp/api.sock"];
+            args.extend(options);
+            let error = Cli::try_parse_from(&args).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                ErrorKind::ArgumentConflict,
+                "options: {options:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_process_umask_reads_the_effective_ids() {
+        // SAFETY: trivially safe
+        let (egid, euid) = unsafe { (libc::getegid(), libc::geteuid()) };
+
+        assert_eq!(process_umask(None), Ok(0o077));
+        assert_eq!(
+            process_umask(Some("0002")),
+            Err(UmaskError::OthersNotMasked(0o002))
+        );
+        // The result follows this process's own ids, whatever they are.
+        let expected = if egid == euid {
+            Ok(0o007)
+        } else {
+            Err(UmaskError::GroupNotPrivate { egid, euid })
+        };
+        assert_eq!(process_umask(Some("0007")), expected);
+    }
+
+    #[test]
+    fn test_umask_private_group() {
+        assert_eq!(require_private_group(1000, 1000), Ok(()));
+        assert_eq!(require_private_group(0, 0), Ok(()));
+        assert_eq!(
+            require_private_group(100, 1000),
+            Err(UmaskError::GroupNotPrivate {
+                egid: 100,
+                euid: 1000
+            })
+        );
+        assert_eq!(
+            require_private_group(1000, 0),
+            Err(UmaskError::GroupNotPrivate {
+                egid: 1000,
+                euid: 0
+            })
+        );
+    }
+
+    #[test]
+    fn test_umask_refused_without_private_group() {
+        // An accepted value is refused when the group is not private, and is
+        // never replaced by the default.
+        assert_eq!(
+            resolve_umask(Some("0007"), 100, 1000),
+            Err(UmaskError::GroupNotPrivate {
+                egid: 100,
+                euid: 1000
+            })
+        );
+        assert_eq!(resolve_umask(Some("0007"), 1000, 1000), Ok(0o007));
     }
 
     fn get_vm_config_from_vec(args: &[&str]) -> VmConfig {
