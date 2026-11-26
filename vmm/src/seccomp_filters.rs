@@ -812,6 +812,13 @@ fn vmm_thread_rules(
         (libc::SYS_munmap, vec![]),
         (libc::SYS_nanosleep, vec![]),
         (libc::SYS_newfstatat, vec![]),
+        // The VMM thread opens files for the run-time requests it serves with
+        // flags that differ by request: read-write disk images (also
+        // O_DIRECT, O_NOFOLLOW), created snapshot and coredump files,
+        // truncated console files, an unnamed O_TMPFILE pmem file, device
+        // nodes (tap, VFIO, vDPA, userfaultfd), O_PATH Landlock rules and
+        // read-only everything else. So these opens are not narrowed by flag.
+        // openat2 opens flat VMDK extents.
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_open, vec![]),
         (libc::SYS_openat, vec![]),
@@ -997,6 +1004,22 @@ fn create_vcpu_ioctl_seccomp_rule(
     Ok(rules)
 }
 
+/// The legacy open, which only x86_64 has (musl calls it where other
+/// architectures have only openat): allowed read-only only, as the default
+/// openat rule is (see get_seccomp_rules and READ_ONLY_OPEN_MASK).
+#[cfg(target_arch = "x86_64")]
+fn read_only_open_rule() -> Result<(i64, Vec<SeccompRule>), BackendError> {
+    Ok((
+        libc::SYS_open,
+        or![and![Cond::new(
+            1, // open() flags argument
+            ArgLen::Dword,
+            MaskedEq(READ_ONLY_OPEN_MASK),
+            libc::O_RDONLY as u64,
+        )?]],
+    ))
+}
+
 fn vcpu_thread_rules(
     hypervisor_type: HypervisorType,
 ) -> Result<Vec<(i64, Vec<SeccompRule>)>, BackendError> {
@@ -1036,19 +1059,13 @@ fn vcpu_thread_rules(
         (libc::SYS_munmap, vec![]),
         (libc::SYS_nanosleep, vec![]),
         (libc::SYS_newfstatat, vec![]),
-        // A vCPU thread opens nothing after start. open is read-only, as the
-        // default openat rule is (see get_seccomp_rules); openat2 is not
-        // allowed, as its flags are in memory seccomp cannot see.
+        // A vCPU thread opens no file of its own after start; only a library
+        // does, such as glibc's read of the overcommit sysctl. So open is
+        // read-only, as the default openat rule is (see get_seccomp_rules);
+        // openat2 is not allowed, as its flags are in memory seccomp cannot
+        // see.
         #[cfg(target_arch = "x86_64")]
-        (
-            libc::SYS_open,
-            or![and![Cond::new(
-                1, // open() flags argument
-                ArgLen::Dword,
-                MaskedEq(READ_ONLY_OPEN_MASK),
-                libc::O_RDONLY as u64,
-            )?]],
-        ),
+        read_only_open_rule()?,
         (libc::SYS_pread64, vec![]),
         (libc::SYS_pwrite64, vec![]),
         (libc::SYS_pwritev2, vec![]),
@@ -1067,10 +1084,22 @@ fn vcpu_thread_rules(
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_stat, vec![]),
         (libc::SYS_statx, vec![]),
+        // A guest's PCI eject runs on a vCPU thread and drops the device,
+        // which removes the socket file it made (vsock, vhost-user). The
+        // other architectures have only unlinkat, which is allowed without
+        // AT_REMOVEDIR, as unlink is.
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_unlink, vec![]),
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-        (libc::SYS_unlinkat, vec![]),
+        (
+            libc::SYS_unlinkat,
+            or![and![Cond::new(
+                2, // unlinkat() flags argument
+                ArgLen::Dword,
+                Eq,
+                0,
+            )?]],
+        ),
         (libc::SYS_writev, vec![]),
     ])
 }
@@ -1190,13 +1219,16 @@ fn migration_thread_rules() -> Result<Vec<(i64, Vec<SeccompRule>)>, BackendError
         (libc::SYS_munmap, vec![]),
         (libc::SYS_nanosleep, vec![]),
         (libc::SYS_newfstatat, vec![]),
-        (libc::SYS_openat, vec![]),
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_poll, vec![]),
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         (libc::SYS_ppoll, vec![]),
+        // The worker opens files only to read them (TLS certificates, name
+        // resolution files, a panic backtrace), so it has no openat rule of
+        // its own: it gets the read-only default (see get_seccomp_rules), and
+        // open is read-only too.
         #[cfg(target_arch = "x86_64")]
-        (libc::SYS_open, vec![]),
+        read_only_open_rule()?,
         (libc::SYS_prctl, vec![]),
         (libc::SYS_pread64, vec![]),
         (libc::SYS_pwrite64, vec![]),
@@ -1402,6 +1434,7 @@ pub fn get_seccomp_filter(
 #[cfg(test)]
 mod tests {
     use std::ffi::CString;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::{fs, io, thread};
@@ -1528,6 +1561,7 @@ mod tests {
             ("main", Thread::Main),
             ("http-api", Thread::HttpApi),
             ("signal-handler", Thread::SignalHandler),
+            ("migration-worker", Thread::MigrationWorker),
             ("migration-tcp-worker", Thread::MigrationTcpWorker),
             ("serial-manager", Thread::SerialManager),
             ("migrate-send-postcopy", Thread::MigrateSendPostcopy),
@@ -1594,18 +1628,17 @@ mod tests {
         );
     }
 
-    /// The VMM thread and the migration worker keep their own openat rule,
-    /// which the read-only rule does not replace: a snapshot's create_new
-    /// open (O_RDWR | O_CREAT | O_EXCL), a truncating open and a pmem
-    /// backing file's O_TMPFILE open are allowed.
+    /// The VMM thread keeps its own openat rule, which the read-only rule
+    /// does not replace: a snapshot's create_new open
+    /// (O_RDWR | O_CREAT | O_EXCL), a truncating open, a pmem backing file's
+    /// O_TMPFILE open, and a Landlock rule's O_PATH open are allowed.
     #[cfg(feature = "kvm")]
     #[test]
-    fn test_vmm_and_migration_worker_openat_allows_writes() {
+    fn test_vmm_openat_allows_writes() {
         let dir = tempfile::tempdir().unwrap();
-        for (thread_name, thread_type, hypervisor_type) in [
-            ("vmm", Thread::Vmm, Some(HypervisorType::Kvm)),
-            ("migration-worker", Thread::MigrationWorker, None),
-        ] {
+        for (thread_name, thread_type, hypervisor_type) in
+            [("vmm", Thread::Vmm, Some(HypervisorType::Kvm))]
+        {
             let created = dir.path().join(format!("{thread_name}-state.json"));
             let cases = vec![
                 (
@@ -1623,6 +1656,11 @@ mod tests {
                     c_path(dir.path()),
                     libc::O_RDWR | libc::O_TMPFILE | libc::O_CLOEXEC,
                 ),
+                (
+                    "landlock path",
+                    c_path(dir.path()),
+                    libc::O_PATH | libc::O_CLOEXEC,
+                ),
             ];
             let results = openat_under_filter(thread_type, hypervisor_type, cases);
             for (name, opened, errno) in results {
@@ -1632,28 +1670,41 @@ mod tests {
         }
     }
 
-    /// The vCPU thread has no openat2 rule (its flags are in memory, out of
-    /// seccomp's sight) and its legacy open rule checks the flags.
+    /// The vCPU thread and the migration worker have no openat2 rule (its
+    /// flags are in memory, out of seccomp's sight) and no openat rule of
+    /// their own, and their legacy open rule checks the flags.
     #[cfg(feature = "kvm")]
     #[test]
-    fn test_vcpu_has_no_openat2_and_open_is_conditional() {
-        let rules = get_seccomp_rules(Thread::Vcpu, Some(HypervisorType::Kvm)).unwrap();
-        assert!(!rules.iter().any(|(nr, _)| *nr == libc::SYS_openat2));
-        #[cfg(target_arch = "x86_64")]
-        assert!(
-            rules
-                .iter()
-                .any(|(nr, r)| *nr == libc::SYS_open && !r.is_empty())
-        );
+    fn test_vcpu_and_migration_worker_have_no_openat2_and_open_is_conditional() {
+        for (thread_type, hypervisor_type) in [
+            (Thread::Vcpu, Some(HypervisorType::Kvm)),
+            (Thread::MigrationWorker, None),
+        ] {
+            let rules = get_seccomp_rules(thread_type, hypervisor_type).unwrap();
+            assert!(!rules.iter().any(|(nr, _)| *nr == libc::SYS_openat2));
+            // Only the read-only default rule, which has a condition.
+            assert!(
+                rules
+                    .iter()
+                    .filter(|(nr, _)| *nr == libc::SYS_openat)
+                    .all(|(_, r)| !r.is_empty())
+            );
+            #[cfg(target_arch = "x86_64")]
+            assert!(
+                rules
+                    .iter()
+                    .any(|(nr, r)| *nr == libc::SYS_open && !r.is_empty())
+            );
+        }
     }
 
-    /// A raw legacy open from a vCPU-filtered thread succeeds only read-only
-    /// without O_CREAT, O_TRUNC, O_APPEND or O_TMPFILE; every other open is
+    /// A raw legacy open from a vCPU- or migration-worker-filtered thread
+    /// succeeds only read-only without O_CREAT, O_TRUNC, O_APPEND or O_TMPFILE; every other open is
     /// refused with EPERM, and the file the refused ones would change is left
     /// as it was.
     #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
     #[test]
-    fn test_vcpu_legacy_open_is_read_only() {
+    fn test_vcpu_and_migration_worker_legacy_open_is_read_only() {
         let dir = tempfile::tempdir().unwrap();
         let existing = dir.path().join("existing");
         fs::write(&existing, b"contents").unwrap();
@@ -1703,15 +1754,20 @@ mod tests {
         ];
 
         let mut wrong = Vec::new();
-        for (name, opened, errno) in
-            open_under_filter(Thread::Vcpu, Some(HypervisorType::Kvm), cases)
-        {
-            let ok = match name {
-                "read-only" | "read-only cloexec" => opened,
-                _ => !opened && errno == Some(libc::EPERM),
-            };
-            if !ok {
-                wrong.push(format!("vcpu {name}: opened {opened}, {errno:?}"));
+        for (thread_name, thread_type, hypervisor_type) in [
+            ("vcpu", Thread::Vcpu, Some(HypervisorType::Kvm)),
+            ("migration-worker", Thread::MigrationWorker, None),
+        ] {
+            for (name, opened, errno) in
+                open_under_filter(thread_type, hypervisor_type, cases.clone())
+            {
+                let ok = match name {
+                    "read-only" | "read-only cloexec" => opened,
+                    _ => !opened && errno == Some(libc::EPERM),
+                };
+                if !ok {
+                    wrong.push(format!("{thread_name} {name}: opened {opened}, {errno:?}"));
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
@@ -1720,6 +1776,118 @@ mod tests {
             fs::read(&existing).unwrap(),
             b"contents",
             "O_TRUNC or O_APPEND changed the file"
+        );
+    }
+
+    /// What a guest's PCI eject needs on a vCPU thread is kept: unlinking the
+    /// socket file of a removed device, punching a hole with
+    /// FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE (a guest_memfd or
+    /// pvmemcontrol page) and writing at an offset (a VFIO region). Any other
+    /// fallocate mode is refused, and so is removing a directory where the
+    /// architecture has only unlinkat.
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn test_vcpu_keeps_unlink_and_punch_hole_and_refuses_other_fallocate() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vsock.sock");
+        fs::write(&socket, b"x").unwrap();
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let data = dir.path().join("data");
+        fs::write(&data, vec![1u8; 8192]).unwrap();
+        let socket_c = c_path(&socket);
+        #[cfg_attr(target_arch = "x86_64", allow(unused_variables))]
+        let subdir_c = c_path(&subdir);
+        let data_file = fs::OpenOptions::new().write(true).open(&data).unwrap();
+        let data_fd = data_file.as_raw_fd();
+
+        let filter = get_seccomp_filter(
+            &SeccompAction::Errno(libc::EPERM as u32),
+            Thread::Vcpu,
+            Some(HypervisorType::Kvm),
+        )
+        .unwrap();
+        // (name, return value, errno), in the order below.
+        let results = thread::spawn(move || {
+            let mut results: Vec<(&'static str, i64, Option<i32>)> = Vec::with_capacity(8);
+            apply_filter(&filter).unwrap();
+            let mut record = |name: &'static str, ret: i64| {
+                results.push((name, ret, io::Error::last_os_error().raw_os_error()));
+            };
+            // SAFETY: the paths are NUL-terminated strings that outlive the
+            // calls and data_fd is an open file; the calls only change the
+            // test's own temporary files.
+            unsafe {
+                #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+                record(
+                    "rmdir",
+                    libc::syscall(
+                        libc::SYS_unlinkat,
+                        libc::AT_FDCWD,
+                        subdir_c.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    ),
+                );
+                #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+                record(
+                    "unlink",
+                    libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, socket_c.as_ptr(), 0),
+                );
+                #[cfg(target_arch = "x86_64")]
+                record("unlink", libc::syscall(libc::SYS_unlink, socket_c.as_ptr()));
+                record(
+                    "punch hole",
+                    libc::syscall(
+                        libc::SYS_fallocate,
+                        data_fd,
+                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        0i64,
+                        4096i64,
+                    ),
+                );
+                record(
+                    "allocate",
+                    libc::syscall(libc::SYS_fallocate, data_fd, 0, 0i64, 16384i64),
+                );
+                record(
+                    "zero range",
+                    libc::syscall(
+                        libc::SYS_fallocate,
+                        data_fd,
+                        libc::FALLOC_FL_ZERO_RANGE,
+                        0i64,
+                        4096i64,
+                    ),
+                );
+                record(
+                    "pwrite",
+                    libc::syscall(libc::SYS_pwrite64, data_fd, c"y".as_ptr(), 1usize, 0i64),
+                );
+            }
+            results
+        })
+        .join()
+        .unwrap();
+
+        let mut wrong = Vec::new();
+        for (name, ret, errno) in results {
+            let refused = matches!(name, "rmdir" | "allocate" | "zero range");
+            let ok = if refused {
+                ret < 0 && errno == Some(libc::EPERM)
+            } else {
+                ret >= 0
+            };
+            if !ok {
+                wrong.push(format!("vcpu {name}: returned {ret}, {errno:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(!socket.exists(), "unlink did not remove the file");
+        assert!(subdir.exists(), "a refused unlink removed the directory");
+        assert_eq!(
+            fs::metadata(&data).unwrap().len(),
+            8192,
+            "a refused fallocate changed the size"
         );
     }
 
