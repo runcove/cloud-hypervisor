@@ -1188,7 +1188,9 @@ fn event_monitor_thread_rules() -> Result<Vec<(i64, Vec<SeccompRule>)>, BackendE
     ])
 }
 
-fn migration_thread_rules() -> Result<Vec<(i64, Vec<SeccompRule>)>, BackendError> {
+fn migration_thread_rules(
+    hypervisor_type: HypervisorType,
+) -> Result<Vec<(i64, Vec<SeccompRule>)>, BackendError> {
     Ok(vec![
         (libc::SYS_accept4, vec![]),
         (libc::SYS_bind, vec![]),
@@ -1209,7 +1211,10 @@ fn migration_thread_rules() -> Result<Vec<(i64, Vec<SeccompRule>)>, BackendError
         (libc::SYS_futex, vec![]),
         (libc::SYS_getrandom, vec![]),
         (libc::SYS_getsockname, vec![]),
-        (libc::SYS_ioctl, vec![]),
+        (
+            libc::SYS_ioctl,
+            create_vmm_ioctl_seccomp_rule(hypervisor_type)?,
+        ),
         (libc::SYS_lseek, vec![]),
         (libc::SYS_madvise, vec![]),
         (libc::SYS_memfd_create, vec![]),
@@ -1359,7 +1364,9 @@ fn get_seccomp_rules(
         #[cfg(feature = "dbus_api")]
         Thread::DBusApi => dbus_api_thread_rules()?,
         Thread::EventMonitor => event_monitor_thread_rules()?,
-        Thread::MigrationWorker => migration_thread_rules()?,
+        Thread::MigrationWorker => migration_thread_rules(
+            hypervisor_type.expect("hypervisor_type is required for MigrationWorker threads"),
+        )?,
         Thread::MigrationTcpWorker => migration_tcp_worker_thread_rules()?,
         Thread::SerialManager => serial_manager_thread_rules()?,
         Thread::SignalHandler => signal_handler_thread_rules()?,
@@ -1572,9 +1579,12 @@ mod tests {
         let mut wrong = Vec::new();
         for (thread_name, thread_type) in threads {
             #[cfg(feature = "kvm")]
+            let hypervisor_type = matches!(thread_type, Thread::Vcpu | Thread::MigrationWorker)
+                .then_some(HypervisorType::Kvm);
+            #[cfg(all(not(feature = "kvm"), feature = "mshv"))]
             let hypervisor_type =
-                matches!(thread_type, Thread::Vcpu).then_some(HypervisorType::Kvm);
-            #[cfg(not(feature = "kvm"))]
+                matches!(thread_type, Thread::MigrationWorker).then_some(HypervisorType::Mshv);
+            #[cfg(not(any(feature = "kvm", feature = "mshv")))]
             let hypervisor_type = None;
             let rules = get_seccomp_rules(thread_type, hypervisor_type).unwrap();
             assert!(rules.iter().any(|(nr, _)| *nr == libc::SYS_exit));
@@ -1670,6 +1680,46 @@ mod tests {
         }
     }
 
+    /// The migration worker's ioctl rule is the VMM thread's closed list,
+    /// not a wider one: it has an ioctl entry, no entry allows any request,
+    /// and every rule in it is one of the VMM thread's.
+    #[test]
+    fn test_migration_worker_ioctl_rules_are_no_wider_than_vmm() {
+        let hypervisor_types: &[HypervisorType] = &[
+            #[cfg(feature = "kvm")]
+            HypervisorType::Kvm,
+            #[cfg(feature = "mshv")]
+            HypervisorType::Mshv,
+        ];
+        for &hypervisor_type in hypervisor_types {
+            let vmm_ioctl = create_vmm_ioctl_seccomp_rule(hypervisor_type).unwrap();
+            assert!(!vmm_ioctl.is_empty());
+
+            let rules = get_seccomp_rules(Thread::MigrationWorker, Some(hypervisor_type)).unwrap();
+            let ioctl_entries: Vec<_> = rules
+                .iter()
+                .filter(|(nr, _)| *nr == libc::SYS_ioctl)
+                .collect();
+            assert!(
+                !ioctl_entries.is_empty(),
+                "{hypervisor_type:?}: the migration worker has no ioctl rule"
+            );
+            for (_, ioctl_rules) in ioctl_entries {
+                // An empty rule list allows any request.
+                assert!(
+                    !ioctl_rules.is_empty(),
+                    "{hypervisor_type:?}: the migration worker allows any ioctl request"
+                );
+                for rule in ioctl_rules {
+                    assert!(
+                        vmm_ioctl.contains(rule),
+                        "{hypervisor_type:?}: an ioctl rule of the migration worker is not in the VMM list: {rule:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The vCPU thread and the migration worker have no openat2 rule (its
     /// flags are in memory, out of seccomp's sight) and no openat rule of
     /// their own, and their legacy open rule checks the flags.
@@ -1678,7 +1728,7 @@ mod tests {
     fn test_vcpu_and_migration_worker_have_no_openat2_and_open_is_conditional() {
         for (thread_type, hypervisor_type) in [
             (Thread::Vcpu, Some(HypervisorType::Kvm)),
-            (Thread::MigrationWorker, None),
+            (Thread::MigrationWorker, Some(HypervisorType::Kvm)),
         ] {
             let rules = get_seccomp_rules(thread_type, hypervisor_type).unwrap();
             assert!(!rules.iter().any(|(nr, _)| *nr == libc::SYS_openat2));
@@ -1756,7 +1806,11 @@ mod tests {
         let mut wrong = Vec::new();
         for (thread_name, thread_type, hypervisor_type) in [
             ("vcpu", Thread::Vcpu, Some(HypervisorType::Kvm)),
-            ("migration-worker", Thread::MigrationWorker, None),
+            (
+                "migration-worker",
+                Thread::MigrationWorker,
+                Some(HypervisorType::Kvm),
+            ),
         ] {
             for (name, opened, errno) in
                 open_under_filter(thread_type, hypervisor_type, cases.clone())
