@@ -8,7 +8,8 @@ name: cove-test
 # one skips, and the root-only tests that passed are listed in the run's
 # notices, which the public API serves without a token.
 # A second job runs .github/cove-ci/tests/test-release-workflow.sh, which checks
-# cove-release.yml itself.
+# cove-release.yml itself, and test-third-party-notices.sh, which checks the
+# notices writer's licence-expression reading and its list of native-code crates.
 
 on:
   push:
@@ -45,6 +46,9 @@ jobs:
 
       - name: test-release-workflow.sh
         run: bash src/.github/cove-ci/tests/test-release-workflow.sh
+
+      - name: test-third-party-notices.sh
+        run: bash src/.github/cove-ci/tests/test-third-party-notices.sh
 
   test:
     name: unit tests
