@@ -235,8 +235,14 @@ jobs:
     env:
       KERNEL_URL: https://github.com/cloud-hypervisor/linux/releases/download/ch-release-v6.16.9-20260508/vmlinux-x86_64
       KERNEL_SHA256: 9d3570b47d5abb069ca00edfbfcef4c68306a9c3d078a01f10082b258f1001b8
-      BUSYBOX_URL: https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox
-      BUSYBOX_SHA256: 6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348
+      # busybox.net does not answer GitHub's runners (every connect stalls
+      # until it times out), so busybox comes from Ubuntu's archive: noble's
+      # release-pocket busybox-static, a static x86_64 binary, which stays in
+      # the pool after updates. The .deb's sha256 is the one Ubuntu's noble
+      # Packages index gives; the binary's is measured from the unpacked file.
+      BUSYBOX_DEB_URL: https://archive.ubuntu.com/ubuntu/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3_amd64.deb
+      BUSYBOX_DEB_SHA256: 9936a597976a42088f977bfb204b84f02615feb42bb732ff1fdb8bef5b5c13f4
+      BUSYBOX_SHA256: ea9426f49b8a9b6d210c7147a3c70142bcc322b21f28227a52872402ed56f2f8
     steps:
       - name: Check out the tagged commit
         env:
@@ -288,9 +294,17 @@ jobs:
         run: |
           set -euo pipefail
           in="$RUNNER_TEMP/smoke/in"
-          curl -fsSL --retry 3 --proto =https --proto-redir =https --max-time 600 -o "$in/vmlinux" "$KERNEL_URL"
-          curl -fsSL --retry 3 --proto =https --proto-redir =https --max-time 600 -o "$RUNNER_TEMP/smoke/busybox" "$BUSYBOX_URL"
+          fetch() { curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --proto =https --proto-redir =https --max-time 600 -o "$1" "$2"; }
+          fetch "$in/vmlinux" "$KERNEL_URL"
           echo "$KERNEL_SHA256  $in/vmlinux" | sha256sum -c -
+          # The .deb is checked before dpkg-deb opens it (-x only unpacks
+          # files; no maintainer script runs), then the binary before use.
+          bb="$RUNNER_TEMP/smoke/busybox-deb"
+          mkdir -p "$bb/root"
+          fetch "$bb/busybox-static.deb" "$BUSYBOX_DEB_URL"
+          echo "$BUSYBOX_DEB_SHA256  $bb/busybox-static.deb" | sha256sum -c -
+          dpkg-deb -x "$bb/busybox-static.deb" "$bb/root"
+          install -m 0755 "$bb/root/usr/bin/busybox" "$RUNNER_TEMP/smoke/busybox"
           echo "$BUSYBOX_SHA256  $RUNNER_TEMP/smoke/busybox" | sha256sum -c -
           python3 src/.github/cove-ci/smoke_tool.py initramfs --busybox "$RUNNER_TEMP/smoke/busybox" --out "$in/initramfs.cpio.gz"
 
