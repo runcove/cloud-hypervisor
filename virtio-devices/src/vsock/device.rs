@@ -382,10 +382,45 @@ pub struct Vsock<B: VsockBackend> {
 pub struct VsockState {
     pub avail_features: u64,
     pub acked_features: u64,
-    #[serde(default, deserialize_with = "deserialize_connections")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_connections",
+        serialize_with = "serialize_connections"
+    )]
     pub connections: Vec<ConnectionInfo>,
     #[serde(default)]
     pub local_port_last: Option<u32>,
+}
+
+/// Writes a stream connection as `[local_port, peer_port]`, the form
+/// releases before SEQPACKET support wrote and read, so a snapshot whose
+/// connections are all streams restores on those releases too. Only a
+/// non-stream connection gets the third element, which those releases refuse.
+fn serialize_connections<S>(
+    connections: &[ConnectionInfo],
+    serializer: S,
+) -> result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Connection {
+        Stream((u32, u32)),
+        Typed(ConnectionInfo),
+    }
+    let mut seq = serializer.serialize_seq(Some(connections.len()))?;
+    for &connection in connections {
+        let (local_port, peer_port, socket_type) = connection;
+        seq.serialize_element(&if socket_type == u16::from(SocketType::Stream) {
+            Connection::Stream((local_port, peer_port))
+        } else {
+            Connection::Typed(connection)
+        })?;
+    }
+    seq.end()
 }
 
 fn deserialize_connections<'de, D>(deserializer: D) -> result::Result<Vec<ConnectionInfo>, D::Error>
@@ -621,6 +656,78 @@ mod tests {
     use super::super::*;
     use super::*;
     use crate::ActivateError;
+
+    const STREAM: u16 = defs::uapi::VSOCK_TYPE_STREAM;
+    const SEQPACKET: u16 = defs::uapi::VSOCK_TYPE_SEQPACKET;
+
+    fn state_with(connections: Vec<ConnectionInfo>) -> VsockState {
+        VsockState {
+            avail_features: 1,
+            acked_features: 2,
+            connections,
+            local_port_last: Some(7),
+        }
+    }
+
+    /// The `VsockState` of the v54.1 line (before SEQPACKET), copied from
+    /// `cove-patches-v54.1`: two-field connections, no `local_port_last`,
+    /// no `deny_unknown_fields`.
+    #[derive(Deserialize)]
+    #[expect(dead_code)]
+    struct VsockStateV54 {
+        avail_features: u64,
+        acked_features: u64,
+        #[serde(default)]
+        connections: Vec<(u32, u32)>,
+    }
+
+    #[test]
+    fn test_vsock_state_connections_serialize_stream_as_two_fields() {
+        let state = state_with(vec![(1, 2, STREAM), (3, 4, SEQPACKET)]);
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            value["connections"],
+            serde_json::json!([[1, 2], [3, 4, SEQPACKET]])
+        );
+        assert_eq!(
+            serde_json::to_string(&state_with(vec![(1073741829, 6001, STREAM)])).unwrap(),
+            r#"{"avail_features":1,"acked_features":2,"connections":[[1073741829,6001]],"local_port_last":7}"#
+        );
+    }
+
+    #[test]
+    fn test_vsock_state_connections_round_trip() {
+        let connections = vec![(1, 2, STREAM), (3, 4, SEQPACKET), (5, 6, STREAM)];
+        let json = serde_json::to_string(&state_with(connections.clone())).unwrap();
+        let state: VsockState = serde_json::from_str(&json).unwrap();
+        assert_eq!(state.connections, connections);
+        assert_eq!(state.local_port_last, Some(7));
+    }
+
+    #[test]
+    fn test_vsock_state_reads_v54_json() {
+        let json = r#"{"avail_features":1,"acked_features":2,"connections":[[1073741829,6001]]}"#;
+        let state: VsockState = serde_json::from_str(json).unwrap();
+        assert_eq!(state.connections, vec![(1073741829, 6001, STREAM)]);
+        assert_eq!(state.local_port_last, None);
+    }
+
+    #[test]
+    fn test_vsock_state_stream_only_restores_on_v54() {
+        let json = serde_json::to_string(&state_with(vec![
+            (1073741829, 6001, STREAM),
+            (1073741830, 6002, STREAM),
+        ]))
+        .unwrap();
+        let old: VsockStateV54 = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            old.connections,
+            vec![(1073741829, 6001), (1073741830, 6002)]
+        );
+        // A SEQPACKET connection is refused, as the v54.1 line cannot serve it.
+        let json = serde_json::to_string(&state_with(vec![(3, 4, SEQPACKET)])).unwrap();
+        assert!(serde_json::from_str::<VsockStateV54>(&json).is_err());
+    }
 
     #[test]
     fn test_virtio_device() {
