@@ -11,7 +11,10 @@
 #                no build script or proc macro, so nothing is compiled there.
 #                33 of block's tests open real io_uring rings, which Docker's
 #                default profile refuses, so this phase runs in a container
-#                that allows io_uring, with no network;
+#                that allows io_uring, with no network. The VHDX tests call
+#                qemu-img, which it gets from four pinned Debian packages the
+#                build phase fetched (sha256-checked) and left beside the
+#                executables; it unpacks them, runs none of their scripts;
 #   test         steps 1-4, then block's clippy and tests, the workspace's
 #                unit tests, and virtio-devices' `virtio_block_filter` seccomp
 #                tests on x86_64-unknown-linux-musl (the target we ship; the
@@ -67,8 +70,8 @@
 #   6. `cargo clippy -D warnings` of the one crate we patch (block), on the
 #      host target, with its io_uring feature (the patched io_uring engine and
 #      its tests only compile with it), then `cargo test --no-run` of the same:
-#      its test executables, with a sha256 MANIFEST, go to $BLOCK_TESTS for
-#      the block-tests phase to run;
+#      its test executables, with a sha256 MANIFEST, and the pinned qemu-img
+#      packages (qemu-debs/) go to $BLOCK_TESTS for the block-tests phase;
 #   7. `cargo zigbuild --release --locked` of the cloud-hypervisor bin for
 #      x86_64- and aarch64-unknown-linux-musl, features io_uring,kvm only;
 #   8. the smoke: the first line of the x86_64 binary's `--version` must be
@@ -196,6 +199,40 @@ export CARGO_HOME
 T_START=$(date +%s)
 phase() { echo; echo "==== $* ($(( $(date +%s) - T_START ))s) ===="; }
 
+# >>> qemu-debs: the qemu-img the block tests call, from four Debian bookworm
+# packages (the build image's own release), every one pinned by sha256 (the
+# value Debian's signed bookworm Packages index gives) and fetched from
+# snapshot.debian.org, where a version stays for good: a point release that
+# drops it from the live mirror cannot break the build. Only qemu-utils, and
+# the three libraries it links that the image lacks; everything else it needs
+# the image has. One line each: file, sha256, path under the archive pool.
+# Kept between these markers because ch-ci/tests runs this text.
+QEMU_SNAPSHOT=https://snapshot.debian.org/archive/debian/20260601T000000Z/pool/main
+QEMU_DEBS=(
+  "qemu-utils_7.2+dfsg-7+deb12u18+b3_amd64.deb 53adfeadecfacde490131beda1c0f2ddedba2f94ed2e44867eac061af2fbfe32 q/qemu"
+  "libaio1_0.3.113-4_amd64.deb d1476e4beab3d85f8a7d31de94c27472711ed3ef399ce70708e24b259426125b liba/libaio"
+  "libfuse3-3_3.14.0-4_amd64.deb bf535cec5e965823fd03199b4029f9e9f3952111eb12824b5d2b96c8cca1a918 f/fuse3"
+  "liburing2_2.3-3_amd64.deb c23077e3640e6cb4b819c134b3f41d5cf21b3edac099654b1b4142c3069a39a3 libu/liburing"
+)
+# <<< qemu-debs
+# >>> qemu-unpack
+unpack_qemu() { # <directory of the .debs> <empty directory to unpack into>
+  # 0 and usr/bin/qemu-img under $2 runs; else the reason on stderr, 1.
+  # Each .deb must be present and exactly its pinned sha256 BEFORE dpkg-deb
+  # opens it; -x only unpacks the files, no maintainer script runs.
+  local debs=$1 root=$2 entry file sha _
+  for entry in "${QEMU_DEBS[@]}"; do
+    read -r file sha _ <<<"$entry"
+    { [ -f "$debs/$file" ] && [ ! -L "$debs/$file" ]; } || { echo "build-static: $debs/$file is missing" >&2; return 1; }
+    echo "$sha  $debs/$file" | sha256sum --strict -c - >/dev/null \
+      || { echo "build-static: $file is not the pinned sha256 $sha" >&2; return 1; }
+    dpkg-deb -x "$debs/$file" "$root" || { echo "build-static: dpkg-deb could not unpack $file" >&2; return 1; }
+  done
+  LD_LIBRARY_PATH="$root/usr/lib/x86_64-linux-gnu" "$root/usr/bin/qemu-img" --version >/dev/null \
+    || { echo "build-static: the unpacked qemu-img does not run" >&2; return 1; }
+}
+# <<< qemu-unpack
+
 if [ "$BUILD_PHASE" = block-tests ]; then
   # A container whose seccomp profile allows io_uring runs block's test
   # executables, which the build phase compiled under Docker's default
@@ -203,6 +240,11 @@ if [ "$BUILD_PHASE" = block-tests ]; then
   # no build script or proc macro runs and nothing can be compiled. Each runs
   # from an empty directory of its own (block's tests read no file of the
   # tree), its stdin closed.
+  phase "qemu-img for the VHDX tests (pinned packages from the build phase, unpacked, none of their scripts run)"
+  QEMU_ROOT=$(mktemp -d) || cannot "mktemp -d failed"
+  unpack_qemu "$BLOCK_TESTS/qemu-debs" "$QEMU_ROOT" || cannot "no pinned qemu-img for block's VHDX tests (the reason is above)"
+  export PATH="$QEMU_ROOT/usr/bin:$PATH" LD_LIBRARY_PATH="$QEMU_ROOT/usr/lib/x86_64-linux-gnu"
+  qemu-img --version | head -n 1
   phase "block tests (the build phase's executables; nothing is compiled here)"
   [ -r "$BLOCK_TESTS/MANIFEST" ] || cannot "no $BLOCK_TESTS/MANIFEST: the build phase wrote no block test executables"
   ( cd "$BLOCK_TESTS" && sha256sum --strict -c MANIFEST ) \
@@ -239,6 +281,14 @@ tar -xzf /tmp/dl/deny.tar.gz -C /usr/local/bin --strip-components=1 "cargo-deny-
 fetch "https://github.com/EmbarkStudios/cargo-about/releases/download/${CARGO_ABOUT_VERSION}/cargo-about-${CARGO_ABOUT_VERSION}-x86_64-unknown-linux-musl.tar.gz" "$CARGO_ABOUT_SHA256" /tmp/dl/about.tar.gz
 tar -xzf /tmp/dl/about.tar.gz -C /usr/local/bin --strip-components=1 "cargo-about-${CARGO_ABOUT_VERSION}-x86_64-unknown-linux-musl/cargo-about"
 rm -rf /tmp/dl
+# qemu-img's packages for the block-tests phase (which has no network), kept
+# in a directory the later steps leave alone and copied to $BLOCK_TESTS after
+# the test executables are collected.
+QEMU_DEBS_DIR=$(mktemp -d) || cannot "mktemp -d failed"
+for entry in "${QEMU_DEBS[@]}"; do
+  read -r qfile qsha qdir <<<"$entry"
+  fetch "$QEMU_SNAPSHOT/$qdir/$qfile" "$qsha" "$QEMU_DEBS_DIR/$qfile"
+done
 command -v python3 >/dev/null || cannot "the build image has no python3 (third-party-notices.py needs it)"
 ZIG_DIR="/opt/zig-x86_64-linux-${ZIG_VERSION}"
 echo "zig $(zig version); $(cargo-zigbuild --version); $(cargo-deny --version); $(cargo-about --version); $(python3 --version)"
@@ -528,6 +578,11 @@ with open(os.path.join(dest, "MANIFEST"), "w") as man:
 # <<< block-test-exes
 block_test_exes "$BLOCK_JSON_DIR/messages.json" "$BLOCK_TESTS" \
   || fail "could not collect block's test executables into $BLOCK_TESTS"
+# The pinned qemu-img packages ride in the same directory (plain files only,
+# which the copy-out accepts). Not in the MANIFEST: the block-tests phase
+# checks each against the pin in this file and runs none of them.
+{ mkdir "$BLOCK_TESTS/qemu-debs" && cp -- "$QEMU_DEBS_DIR"/*.deb "$BLOCK_TESTS/qemu-debs/"; } \
+  || fail "could not copy the qemu-img packages into $BLOCK_TESTS"
 
 declare -A TIMES
 for target in "${TARGETS[@]}"; do
