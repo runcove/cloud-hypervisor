@@ -42,6 +42,9 @@ enum Error {
     #[cfg(feature = "dbus_api")]
     #[error("D-Bus API Client Error")]
     DBusApiClient(#[source] zbus::Error),
+    #[cfg(feature = "dbus_api")]
+    #[error("page-out is only available on the HTTP API socket")]
+    PageOutHttpOnly,
     #[error("Error parsing device syntax")]
     AddDeviceConfig(#[source] config::Error),
     #[error("Error parsing disk syntax")]
@@ -345,6 +348,9 @@ fn rest_api_do_command(
         Command::Pause => {
             simple_api_command(socket, "PUT", "pause", None).map_err(Error::HttpApiClient)
         }
+        Command::PageOut => {
+            simple_api_command(socket, "PUT", "page-out", None).map_err(Error::HttpApiClient)
+        }
         Command::Info => {
             simple_api_command(socket, "GET", "info", None).map_err(Error::HttpApiClient)
         }
@@ -521,6 +527,7 @@ fn dbus_api_do_command(
         Command::PowerButton => proxy.api_vm_power_button(),
         Command::Reboot => proxy.api_vm_reboot(),
         Command::Pause => proxy.api_vm_pause(),
+        Command::PageOut => Err(Error::PageOutHttpOnly),
         Command::Info => proxy.api_vm_info(),
         Command::BalloonStats => proxy.api_vm_balloon_stats(),
         Command::Counters => proxy.api_vm_counters(),
@@ -931,6 +938,8 @@ enum Command {
     Info,
     #[command(about = "Trigger NMI")]
     Nmi,
+    #[command(about = "Page out the guest memory of a paused VM")]
+    PageOut,
     #[command(about = "Pause the VM")]
     Pause,
     #[command(about = "Ping the VMM to check for API server availability")]

@@ -98,6 +98,7 @@ use crate::igvm::{igvm_loader, parse_igvm};
 use crate::landlock::LandlockError;
 use crate::memory_manager::{
     Error as MemoryManagerError, MemoryManager, MemoryManagerSnapshotData, MemoryRangePolicy,
+    PageOutReport,
 };
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use crate::migration::url_to_file;
@@ -190,6 +191,9 @@ pub enum Error {
 
     #[error("VM is not running")]
     VmNotRunning,
+
+    #[error("VM is not paused")]
+    VmNotPaused,
 
     #[error("VM is currently migrating and can't be modified")]
     VmMigrating,
@@ -3059,6 +3063,26 @@ impl Vm {
     pub fn device_manager(&self) -> &Arc<Mutex<DeviceManager>> {
         &self.device_manager
     }
+
+    /// Pages out the guest memory of a paused VM, and reports the bytes
+    /// advised and skipped.
+    pub fn page_out(&self) -> Result<PageOutReport> {
+        ensure_paused(self.get_state())?;
+        self.memory_manager
+            .lock()
+            .unwrap()
+            .page_out()
+            .map_err(Error::MemoryManager)
+    }
+}
+
+/// Page-out is only allowed while the vCPUs are stopped.
+fn ensure_paused(state: VmState) -> Result<()> {
+    if state == VmState::Paused {
+        Ok(())
+    } else {
+        Err(Error::VmNotPaused)
+    }
 }
 
 impl Pausable for Vm {
@@ -3509,6 +3533,19 @@ mod tests {
     #[test]
     fn test_vm_shutdown_transitions() {
         test_vm_state_transitions(VmState::Shutdown);
+    }
+
+    #[test]
+    fn test_page_out_is_refused_unless_paused() {
+        for state in [
+            VmState::Created,
+            VmState::Running,
+            VmState::Shutdown,
+            VmState::BreakPoint,
+        ] {
+            assert!(matches!(ensure_paused(state), Err(Error::VmNotPaused)));
+        }
+        ensure_paused(VmState::Paused).unwrap();
     }
 
     #[test]
