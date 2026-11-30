@@ -5801,6 +5801,45 @@ mod common_parallel {
         _test_counters(&guest);
     }
 
+    // Needs /dev/kvm and the guest image: not run where the fork's CI has
+    // no KVM. vm.page-out is refused while the VM runs, works once it is
+    // paused, and the guest is still alive after a resume.
+    #[test]
+    fn test_vm_page_out() {
+        let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(disk_config));
+        let api_socket = temp_api_path(&guest.tmp_dir);
+
+        let mut cmd = GuestCommand::new(&guest);
+        cmd.args(["--cpus", "boot=2"])
+            .args(["--memory", "size=1G"])
+            .default_kernel_cmdline()
+            .default_disks()
+            .args(["--net", guest.default_net_string().as_str()])
+            .args(["--api-socket", &api_socket])
+            .capture_output();
+
+        let mut child = cmd.spawn().unwrap();
+
+        let r = panic::catch_unwind(|| {
+            guest.wait_vm_boot().unwrap();
+
+            // Refused while running.
+            assert!(!remote_command(&api_socket, "page-out", None));
+
+            assert!(remote_command(&api_socket, "pause", None));
+            assert!(remote_command(&api_socket, "page-out", None));
+
+            assert!(remote_command(&api_socket, "resume", None));
+            guest.ssh_command("true").unwrap();
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+
+        handle_child_output(r, &output);
+    }
+
     #[test]
     #[cfg(feature = "guest_debug")]
     fn test_coredump() {

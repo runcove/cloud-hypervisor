@@ -31,9 +31,9 @@ use crate::api::VmCoredump;
 use crate::api::{
     AddDisk, ApiError, ApiRequest, VmAddDevice, VmAddFs, VmAddGenericVhostUser, VmAddNet,
     VmAddPmem, VmAddUserDevice, VmAddVdpa, VmAddVsock, VmBoot, VmCancelMigration, VmCounters,
-    VmDelete, VmNmi, VmPause, VmPowerButton, VmReboot, VmReceiveMigration, VmRemoveDevice,
-    VmResize, VmResizeDisk, VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown,
-    VmSnapshot,
+    VmDelete, VmNmi, VmPageOut, VmPause, VmPowerButton, VmReboot, VmReceiveMigration,
+    VmRemoveDevice, VmResize, VmResizeDisk, VmResizeZone, VmRestore, VmResume, VmSendMigration,
+    VmShutdown, VmSnapshot,
 };
 use crate::config::ValidationError;
 use crate::device_manager::DeviceManagerError;
@@ -116,6 +116,7 @@ fn api_error_status_code(error: &ApiError) -> StatusCode {
         ) => StatusCode::NotFound,
         Some(
             VmError::VmMigrating
+            | VmError::VmNotPaused
             | VmError::VmRestoring
             | VmError::VmRestoreFailed
             | VmError::DeviceManager(DeviceManagerError::IdentifierNotUnique(_)),
@@ -284,6 +285,10 @@ pub static HTTP_ROUTES: LazyLock<HttpRoutes> = LazyLock::new(|| {
         Box::new(VmActionHandler::new(&VmDelete)),
     );
     r.routes.insert(endpoint!("/vm.info"), Box::new(VmInfo {}));
+    r.routes.insert(
+        endpoint!("/vm.page-out"),
+        Box::new(VmActionHandler::new(&VmPageOut)),
+    );
     r.routes.insert(
         endpoint!("/vm.pause"),
         Box::new(VmActionHandler::new(&VmPause)),
@@ -553,6 +558,14 @@ mod tests {
                 DeviceManagerError::UnknownDeviceId("disk0".to_string())
             ))),
             StatusCode::NotFound
+        );
+    }
+
+    #[test]
+    fn test_page_out_of_a_running_vm_maps_to_conflict() {
+        assert_eq!(
+            api_error_status_code(&ApiError::VmPageOut(VmError::VmNotPaused)),
+            StatusCode::Conflict
         );
     }
 

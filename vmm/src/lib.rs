@@ -50,7 +50,8 @@ use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
 use crate::api::{
     ApiRequest, ApiResponse, BalloonStatsResponse, MigrationMode, RequestHandler, TimeoutStrategy,
-    VmInfoResponse, VmReceiveMigrationData, VmSendMigrationData, VmmPingResponse,
+    VmInfoResponse, VmPageOutResponse, VmReceiveMigrationData, VmSendMigrationData,
+    VmmPingResponse,
 };
 use crate::config::{MemoryRestoreMode, RestoreConfig, VmMemoryZoneUpdateData, add_to_config};
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
@@ -3323,6 +3324,25 @@ impl RequestHandler for Vmm {
         }
     }
 
+    fn vm_page_out(&mut self) -> result::Result<Option<Vec<u8>>, VmError> {
+        match self.vm {
+            VmOwnership::Owned(ref vm) => {
+                let advised_bytes = vm.page_out()?;
+                serde_json::to_vec(&VmPageOutResponse { advised_bytes })
+                    .map(Some)
+                    .map_err(VmError::SerializeJson)
+            }
+            VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
+            VmOwnership::None => {
+                if self.vm_config.is_none() {
+                    Err(VmError::VmNotCreated)
+                } else {
+                    Err(VmError::VmNotRunning)
+                }
+            }
+        }
+    }
+
     fn vm_counters(&mut self) -> result::Result<Option<Vec<u8>>, VmError> {
         match self.vm {
             VmOwnership::Owned(ref mut vm) => {
@@ -3837,6 +3857,7 @@ mod tests {
         let mut vmm = create_dummy_vmm();
 
         assert!(matches!(vmm.vm_pause(), Err(VmError::VmNotCreated)));
+        assert!(matches!(vmm.vm_page_out(), Err(VmError::VmNotCreated)));
         assert!(matches!(vmm.vm_resume(), Err(VmError::VmNotCreated)));
         assert!(matches!(vmm.vm_power_button(), Err(VmError::VmNotCreated)));
         assert!(matches!(vmm.vm_shutdown(), Err(VmError::VmNotCreated)));
@@ -3844,6 +3865,7 @@ mod tests {
         vmm.vm_create(create_dummy_vm_config()).unwrap();
 
         assert!(matches!(vmm.vm_pause(), Err(VmError::VmNotRunning)));
+        assert!(matches!(vmm.vm_page_out(), Err(VmError::VmNotRunning)));
         assert!(matches!(vmm.vm_resume(), Err(VmError::VmNotRunning)));
         assert!(matches!(vmm.vm_power_button(), Err(VmError::VmNotRunning)));
         assert!(matches!(vmm.vm_shutdown(), Err(VmError::VmNotRunning)));

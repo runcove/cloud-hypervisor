@@ -40,6 +40,9 @@ enum Error {
     #[cfg(feature = "dbus_api")]
     #[error("D-Bus API Client Error")]
     DBusApiClient(#[source] zbus::Error),
+    #[cfg(feature = "dbus_api")]
+    #[error("page-out is only available on the HTTP API socket")]
+    PageOutHttpOnly,
     #[error("Error parsing CPU count")]
     InvalidCpuCount(#[source] num::ParseIntError),
     #[error("Error parsing memory size")]
@@ -318,6 +321,9 @@ fn rest_api_do_command(matches: &ArgMatches, socket: &mut UnixStream) -> ApiResu
         Some("pause") => {
             simple_api_command(socket, "PUT", "pause", None).map_err(Error::HttpApiClient)
         }
+        Some("page-out") => {
+            simple_api_command(socket, "PUT", "page-out", None).map_err(Error::HttpApiClient)
+        }
         Some("info") => {
             simple_api_command(socket, "GET", "info", None).map_err(Error::HttpApiClient)
         }
@@ -588,6 +594,7 @@ fn dbus_api_do_command(matches: &ArgMatches, proxy: &DBusApi1ProxyBlocking<'_>) 
         Some("power-button") => proxy.api_vm_power_button(),
         Some("reboot") => proxy.api_vm_reboot(),
         Some("pause") => proxy.api_vm_pause(),
+        Some("page-out") => Err(Error::PageOutHttpOnly),
         Some("info") => proxy.api_vm_info(),
         Some("balloon-stats") => proxy.api_vm_balloon_stats(),
         Some("counters") => proxy.api_vm_counters(),
@@ -1104,6 +1111,7 @@ fn get_cli_commands_sorted() -> Box<[Command]> {
         Command::new("delete").about("Delete a VM"),
         Command::new("info").about("Info on the VM"),
         Command::new("nmi").about("Trigger NMI"),
+        Command::new("page-out").about("Page out the guest memory of a paused VM"),
         Command::new("pause").about("Pause the VM"),
         Command::new("ping").about("Ping the VMM to check for API server availability"),
         Command::new("power-button").about("Trigger a power button in the VM"),
