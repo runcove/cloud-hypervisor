@@ -106,6 +106,7 @@ use crate::landlock::LandlockError;
 use crate::memory_manager;
 use crate::memory_manager::{
     Error as MemoryManagerError, MemoryManager, MemoryManagerSnapshotData, MemoryRangePolicy,
+    PageOutReport,
 };
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use crate::migration::url_to_file;
@@ -3462,9 +3463,9 @@ impl Vm {
         &self.device_manager
     }
 
-    /// Pages out the guest memory of a paused VM, and returns the number of
-    /// bytes advised.
-    pub fn page_out(&self) -> Result<u64> {
+    /// Pages out the guest memory of a paused VM, and reports the bytes
+    /// advised and skipped.
+    pub fn page_out(&self) -> Result<PageOutReport> {
         ensure_paused(self.get_state())?;
         self.memory_manager
             .lock()

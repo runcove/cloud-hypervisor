@@ -1435,12 +1435,12 @@ mod tests {
         // The filter stays on the thread, so run it on one of its own.
         let advised = thread::spawn(move || {
             apply_filter(&filter).unwrap();
-            let advised = page_out_guest_memory(&gm);
+            let advised = page_out_guest_memory(&gm, |_| false);
             // gm drops here, under the filter, as it does in the vmm thread.
             advised
         })
         .join()
         .unwrap();
-        assert_eq!(advised.unwrap(), 1 << 20);
+        assert_eq!(advised.unwrap().advised_bytes, 1 << 20);
     }
 }

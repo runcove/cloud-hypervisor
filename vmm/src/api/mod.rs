@@ -1634,6 +1634,9 @@ impl ApiAction for VmInfo {
 pub struct VmPageOutResponse {
     /// Bytes of guest memory the kernel was advised to reclaim.
     pub advised_bytes: u64,
+    /// Bytes of guest memory that cannot be paged out (hugetlb backed zones)
+    /// and were left alone.
+    pub skipped_bytes: u64,
 }
 
 pub struct VmPageOut;
