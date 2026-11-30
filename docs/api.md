@@ -92,6 +92,7 @@ The Cloud Hypervisor API exposes the following actions through its endpoints:
 | Delete the VM                           | `/vm.delete`                 | N/A                               | N/A                             | N/A                                                      |
 | Dump the VM information                 | `/vm.info`                   | N/A                               | `/schemas/VmInfo`               | The VM is created                                        |
 | Inject an NMI                           | `/vm.nmi`                    | N/A                               | N/A                             | The VM is booted                                         |
+| Page out the guest memory of the VM     | `/vm.page-out`               | N/A                               | `/schemas/VmPageOutResponse`    | The VM is paused                                         |
 | Pause the VM                            | `/vm.pause`                  | N/A                               | N/A                             | The VM is booted                                         |
 | Trigger power button of the VM          | `/vm.power-button`           | N/A                               | N/A                             | The VM is booted                                         |
 | Reboot the VM                           | `/vm.reboot`                 | N/A                               | N/A                             | The VM is booted                                         |
@@ -106,6 +107,15 @@ The Cloud Hypervisor API exposes the following actions through its endpoints:
 | Start to send migration to target       | `/vm.send-migration`         | `/schemas/SendMigrationData`      | N/A                             | The VM is booted and (shared mem or hugepages enabled)   |
 | Shut the VM down                        | `/vm.shutdown`               | N/A                               | N/A                             | The VM is booted                                         |
 | Take a snapshot of the VM               | `/vm.snapshot`               | `/schemas/VmSnapshotConfig`       | N/A                             | The VM is paused                                         |
+
+`/vm.page-out` advises the kernel (`MADV_PAGEOUT`) over the guest memory
+regions of a paused VM and answers `{"advised_bytes": N, "skipped_bytes": M}`.
+`advised_bytes` counts the regions advised, not the pages freed (a virtio-mem
+zone counts at its full size). `skipped_bytes` counts hugetlb backed zones, which
+the kernel cannot page out. The call holds the memory manager lock until the
+kernel has queued every page, so on a large VM writing to swap it can take
+seconds: allow for that in client timeouts. A VM that is not paused, including
+one that is created but not booted, gets 409.
 
 * The `vmcoredump` action is available exclusively for the `x86_64`
 architecture and can be executed only when the `guest_debug` feature is

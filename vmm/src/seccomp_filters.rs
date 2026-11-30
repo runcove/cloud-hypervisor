@@ -1406,3 +1406,41 @@ pub fn get_seccomp_filter(
         .map_err(Error::Backend),
     }
 }
+
+#[cfg(all(test, feature = "kvm"))]
+mod tests {
+    use std::thread;
+
+    use hypervisor::HypervisorType;
+    use seccompiler::{SeccompAction, apply_filter};
+    use vm_memory::{GuestAddress, GuestMemoryMmap};
+
+    use super::{Thread, get_seccomp_filter};
+    use crate::memory_manager::page_out_guest_memory;
+
+    // vm.page-out runs on the vmm thread. Its madvise rule has no argument
+    // filter (see vmm_thread_rules), so this checks that page-out works under
+    // the real filter; it does not check that other advice values are refused,
+    // because they are not.
+    #[test]
+    fn vmm_thread_filter_allows_page_out() {
+        let gm = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
+        let filter = get_seccomp_filter(
+            &SeccompAction::Errno(libc::EPERM as u32),
+            Thread::Vmm,
+            Some(HypervisorType::Kvm),
+        )
+        .unwrap();
+
+        // The filter stays on the thread, so run it on one of its own.
+        let advised = thread::spawn(move || {
+            apply_filter(&filter).unwrap();
+            let advised = page_out_guest_memory(&gm, |_| false);
+            // gm drops here, under the filter, as it does in the vmm thread.
+            advised
+        })
+        .join()
+        .unwrap();
+        assert_eq!(advised.unwrap().advised_bytes, 1 << 20);
+    }
+}
