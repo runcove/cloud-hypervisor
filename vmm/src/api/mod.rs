@@ -113,6 +113,10 @@ pub enum ApiError {
     #[error("The VM could not be paused")]
     VmPause(#[source] VmError),
 
+    /// Cannot page out the guest memory of the VM
+    #[error("Failed to page out the guest memory")]
+    VmPageOut(#[source] VmError),
+
     /// The VM could not resume.
     #[error("The VM could not resume")]
     VmResume(#[source] VmError),
@@ -881,6 +885,8 @@ pub trait RequestHandler {
 
     fn vm_pause(&mut self) -> Result<(), VmError>;
 
+    fn vm_page_out(&mut self) -> Result<Option<Vec<u8>>, VmError>;
+
     fn vm_resume(&mut self) -> Result<(), VmError>;
 
     fn vm_snapshot(&mut self, destination_url: &str) -> Result<(), VmError>;
@@ -1605,6 +1611,46 @@ impl ApiAction for VmInfo {
             ApiResponsePayload::VmInfo(info) => Ok(info),
             _ => Err(ApiError::ResponsePayloadType),
         }
+    }
+}
+
+/// Response of `vm.page-out`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VmPageOutResponse {
+    /// Bytes of guest memory the kernel was advised to reclaim.
+    pub advised_bytes: u64,
+}
+
+pub struct VmPageOut;
+
+impl ApiAction for VmPageOut {
+    type RequestBody = ();
+    type ResponseBody = Option<Body>;
+
+    fn request(&self, _: Self::RequestBody, response_sender: Sender<ApiResponse>) -> ApiRequest {
+        Box::new(move |vmm| {
+            info!("API request event: VmPageOut");
+
+            let response = vmm
+                .vm_page_out()
+                .map_err(ApiError::VmPageOut)
+                .map(ApiResponsePayload::VmAction);
+
+            response_sender
+                .send(response)
+                .map_err(VmmError::ApiResponseSend)?;
+
+            Ok(false)
+        })
+    }
+
+    fn send(
+        &self,
+        api_evt: EventFd,
+        api_sender: Sender<ApiRequest>,
+        data: Self::RequestBody,
+    ) -> ApiResult<Self::ResponseBody> {
+        get_response_body(self, api_evt, api_sender, data)
     }
 }
 

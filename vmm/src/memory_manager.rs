@@ -7,7 +7,6 @@ use std::cmp::Reverse;
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use std::collections::BTreeMap;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::mem::{self, MaybeUninit, zeroed};
@@ -19,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Barrier, Mutex};
-use std::{cmp, ffi, panic, process, result, thread, time};
+use std::{cmp, ffi, fmt, panic, process, result, thread, time};
 
 use acpi_tables::{Aml, aml};
 use anyhow::{Context, anyhow};
@@ -528,6 +527,27 @@ struct CowSource {
     pagemap: PageMap,
 }
 
+/// Advises the kernel to reclaim (`MADV_PAGEOUT`) each region of `guest_memory`
+/// and returns the number of bytes advised (not the number reclaimed).
+pub(crate) fn page_out_guest_memory(guest_memory: &GuestMemory) -> Result<u64, Error> {
+    let mut advised = 0u64;
+    for region in guest_memory.iter() {
+        let host = guest_memory
+            .get_host_address(region.start_addr())
+            .map_err(|e| Error::PageOut(io::Error::other(e)))?;
+        let len = region.len();
+        // SAFETY: host and len name a whole guest memory region, which stays
+        // mapped for as long as guest_memory is borrowed. MADV_PAGEOUT only
+        // reclaims pages and does not change their contents.
+        let ret = unsafe { libc::madvise(host.cast(), len as usize, libc::MADV_PAGEOUT) };
+        if ret != 0 {
+            return Err(Error::PageOut(io::Error::last_os_error()));
+        }
+        advised += len;
+    }
+    Ok(advised)
+}
+
 pub struct MemoryManager {
     boot_guest_memory: GuestMemory,
     guest_memory: GuestMemoryAtomic<GuestMemory>,
@@ -574,6 +594,10 @@ pub struct MemoryManager {
 
 #[derive(Error, Debug)]
 pub enum Error {
+    /// Failed to page out guest memory.
+    #[error("Failed to page out guest memory")]
+    PageOut(#[source] io::Error),
+
     /// Failed to create shared file.
     #[error("Failed to create shared file")]
     SharedFileCreate(#[source] io::Error),
@@ -3562,6 +3586,15 @@ impl MemoryManager {
         &mut self.memory_zones
     }
 
+    /// Advises the kernel to reclaim (`MADV_PAGEOUT`) every guest memory
+    /// region, and returns the number of bytes advised.
+    ///
+    /// Only the mappings of the guest memory regions are touched, never the
+    /// VMM's own memory. The ranges come from the guest memory map itself.
+    pub fn page_out(&self) -> Result<u64, Error> {
+        page_out_guest_memory(&self.guest_memory.memory())
+    }
+
     pub fn memory_range_table(
         &self,
         mode: MemoryRangePolicy,
@@ -6078,6 +6111,67 @@ mod tests {
         assert_eq!(file.metadata().unwrap().len(), 8 * MIB);
         discard(&gm, 3 * MIB, get_page_size());
         assert_eq!(gm.read_obj::<u8>(GuestAddress(3 * MIB)).unwrap(), 0);
+    }
+
+    // Rss in bytes of the VMA holding `gpa`, from /proc/self/smaps.
+    fn gpa_rss(gm: &GuestMemory, gpa: u64) -> u64 {
+        let host = gm.get_host_address(GuestAddress(gpa)).unwrap() as usize;
+        let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for line in smaps.lines() {
+            if let Some((lo, rest)) = line.split_once('-')
+                && let Some(hi) = rest.split_whitespace().next()
+                && let (Ok(lo), Ok(hi)) =
+                    (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+            {
+                inside = (lo..hi).contains(&host);
+            } else if inside && let Some(kb) = line.strip_prefix("Rss:") {
+                return kb
+                    .trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap()
+                    * 1024;
+            }
+        }
+        panic!("guest address not found in /proc/self/smaps");
+    }
+
+    #[test]
+    fn page_out_reports_every_region_and_only_those() {
+        let gm = GuestMemory::from_ranges(&[
+            (GuestAddress(0), (2 * MIB) as usize),
+            (GuestAddress(16 * MIB), (4 * MIB) as usize),
+        ])
+        .unwrap();
+        // Touch some pages so the advice has something to look at.
+        gm.write_obj::<u8>(1, GuestAddress(0)).unwrap();
+        gm.write_obj::<u8>(1, GuestAddress(16 * MIB)).unwrap();
+
+        assert_eq!(page_out_guest_memory(&gm).unwrap(), 6 * MIB);
+        // The contents survive: paged-out pages are faulted back in.
+        assert_eq!(gm.read_obj::<u8>(GuestAddress(0)).unwrap(), 1);
+        assert_eq!(gm.read_obj::<u8>(GuestAddress(16 * MIB)).unwrap(), 1);
+    }
+
+    #[test]
+    fn page_out_drops_resident_pages() {
+        // A clean private file mapping is reclaimable without any swap, so
+        // its residency must drop after the advice.
+        let len = 4 * MIB;
+        let file = snapshot_file(&[(0xab, len)]);
+        let gm = private_file_mapping(file.as_file(), len);
+        let mut byte = [0u8; 1];
+        for off in (0..len).step_by(page_size() as usize) {
+            gm.read_slice(&mut byte, GuestAddress(off)).unwrap();
+        }
+        let before = gpa_rss(&gm, 0);
+        assert!(before >= len / 2, "mapping not resident: {before}");
+
+        assert_eq!(page_out_guest_memory(&gm).unwrap(), len);
+        let after = gpa_rss(&gm, 0);
+        assert!(after < before, "rss {after} not below {before}");
     }
 
     // Guest RAM with `file` mapped privately over it, as the copy-on-write

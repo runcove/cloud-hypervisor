@@ -1982,4 +1982,31 @@ mod tests {
             assert!(rules.iter().any(|(number, _)| *number == syscall));
         }
     }
+
+    // vm.page-out runs on the vmm thread. Its madvise rule has no argument
+    // filter (see vmm_thread_rules), so this checks that page-out works under
+    // the real filter; it does not check that other advice values are refused,
+    // because they are not.
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn vmm_thread_filter_allows_page_out() {
+        let gm = crate::GuestMemory::from_ranges(&[(vm_memory::GuestAddress(0), 1 << 20)]).unwrap();
+        let filter = get_seccomp_filter(
+            &SeccompAction::Errno(libc::EPERM as u32),
+            Thread::Vmm,
+            Some(HypervisorType::Kvm),
+        )
+        .unwrap();
+
+        // The filter stays on the thread, so run it on one of its own.
+        let advised = thread::spawn(move || {
+            apply_filter(&filter).unwrap();
+            let advised = crate::memory_manager::page_out_guest_memory(&gm);
+            // gm drops here, under the filter, as it does in the vmm thread.
+            advised
+        })
+        .join()
+        .unwrap();
+        assert_eq!(advised.unwrap(), 1 << 20);
+    }
 }

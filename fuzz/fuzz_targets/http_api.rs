@@ -101,6 +101,10 @@ impl RequestHandler for StubApiRequestHandler {
         Ok(())
     }
 
+    fn vm_page_out(&mut self) -> Result<Option<Vec<u8>>, VmError> {
+        Ok(None)
+    }
+
     fn vm_resume(&mut self) -> Result<(), VmError> {
         Ok(())
     }
