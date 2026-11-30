@@ -119,6 +119,10 @@ paths:
         Advises the kernel (MADV_PAGEOUT) over the guest memory regions only,
         never the VMM's own memory. The request takes no body. The pages are
         written to the host's swap, if there is any, with their contents.
+        Zones backed by hugetlb pages cannot be paged out by the kernel and
+        are skipped up front; their size is reported in skipped_bytes.
+        The call holds the memory manager lock and can take seconds on a
+        large VM.
       operationId: pageOutVM
       responses:
         200:
@@ -130,9 +134,9 @@ paths:
         404:
           description: The VM instance could not be paged out because it is not created yet.
         409:
-          description: The VM instance is not paused, or is migrating.
+          description: The VM instance is not paused (including created but not booted), or is migrating.
         500:
-          description: The kernel refused the advice.
+          description: The kernel returned an error for the advice.
 
   /vm.pause:
     put:
@@ -747,12 +751,20 @@ components:
     VmPageOutResponse:
       required:
         - advised_bytes
+        - skipped_bytes
       type: object
       properties:
         advised_bytes:
           type: integer
           format: int64
-          description: Bytes of guest memory the kernel was advised to reclaim.
+          description: >
+            Bytes of guest memory regions the kernel was advised to reclaim.
+            Advised, not freed: a virtio-mem zone counts at its full size,
+            plugged or not.
+        skipped_bytes:
+          type: integer
+          format: int64
+          description: Bytes of guest memory regions that cannot be paged out (hugetlb backed zones) and were left alone.
 
     BalloonStatsResponse:
       required:

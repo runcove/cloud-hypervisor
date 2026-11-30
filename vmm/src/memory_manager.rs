@@ -527,15 +527,35 @@ struct CowSource {
     pagemap: PageMap,
 }
 
-/// Advises the kernel to reclaim (`MADV_PAGEOUT`) each region of `guest_memory`
-/// and returns the number of bytes advised (not the number reclaimed).
-pub(crate) fn page_out_guest_memory(guest_memory: &GuestMemory) -> Result<u64, Error> {
-    let mut advised = 0u64;
+/// What a page-out advised and what it left alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageOutReport {
+    /// Bytes of regions the kernel was advised on (advised, not freed).
+    pub advised_bytes: u64,
+    /// Bytes of regions that cannot be paged out and were not advised.
+    pub skipped_bytes: u64,
+}
+
+/// Advises the kernel to reclaim (`MADV_PAGEOUT`) each region of
+/// `guest_memory` that `skip` does not name, by start address. The advice
+/// counts are in bytes of region, not of pages reclaimed.
+pub(crate) fn page_out_guest_memory(
+    guest_memory: &GuestMemory,
+    skip: impl Fn(u64) -> bool,
+) -> Result<PageOutReport, Error> {
+    let mut report = PageOutReport {
+        advised_bytes: 0,
+        skipped_bytes: 0,
+    };
     for region in guest_memory.iter() {
+        let len = region.len();
+        if skip(region.start_addr().raw_value()) {
+            report.skipped_bytes += len;
+            continue;
+        }
         let host = guest_memory
             .get_host_address(region.start_addr())
             .map_err(|e| Error::PageOut(io::Error::other(e)))?;
-        let len = region.len();
         // SAFETY: host and len name a whole guest memory region, which stays
         // mapped for as long as guest_memory is borrowed. MADV_PAGEOUT only
         // reclaims pages and does not change their contents.
@@ -543,9 +563,29 @@ pub(crate) fn page_out_guest_memory(guest_memory: &GuestMemory) -> Result<u64, E
         if ret != 0 {
             return Err(Error::PageOut(io::Error::last_os_error()));
         }
-        advised += len;
+        report.advised_bytes += len;
     }
-    Ok(advised)
+    Ok(report)
+}
+
+/// Start addresses of the regions of `zones` that MADV_PAGEOUT refuses with
+/// EINVAL: hugetlb backed ones (`hugepages`, or a backing file whose page
+/// size is above the system one). CH never mlocks guest RAM, and device
+/// memory (PFN maps) is not part of any zone.
+fn unpageable_region_starts(zones: &MemoryZones) -> HashSet<u64> {
+    // SAFETY: FFI call. Trivially safe.
+    let system_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    let mut starts = HashSet::new();
+    for zone in zones.values() {
+        if !zone.hugepages && zone.backing_page_size <= system_page_size {
+            continue;
+        }
+        starts.extend(zone.regions.iter().map(|r| r.start_addr().raw_value()));
+        if let Some(virtio_mem_zone) = &zone.virtio_mem_zone {
+            starts.insert(virtio_mem_zone.region.start_addr().raw_value());
+        }
+    }
+    starts
 }
 
 pub struct MemoryManager {
@@ -3587,12 +3627,14 @@ impl MemoryManager {
     }
 
     /// Advises the kernel to reclaim (`MADV_PAGEOUT`) every guest memory
-    /// region, and returns the number of bytes advised.
+    /// region it can, and reports the bytes advised and the bytes skipped
+    /// (hugetlb backed zones).
     ///
     /// Only the mappings of the guest memory regions are touched, never the
     /// VMM's own memory. The ranges come from the guest memory map itself.
-    pub fn page_out(&self) -> Result<u64, Error> {
-        page_out_guest_memory(&self.guest_memory.memory())
+    pub fn page_out(&self) -> Result<PageOutReport, Error> {
+        let skip = unpageable_region_starts(&self.memory_zones);
+        page_out_guest_memory(&self.guest_memory.memory(), |start| skip.contains(&start))
     }
 
     pub fn memory_range_table(
@@ -6149,10 +6191,61 @@ mod tests {
         gm.write_obj::<u8>(1, GuestAddress(0)).unwrap();
         gm.write_obj::<u8>(1, GuestAddress(16 * MIB)).unwrap();
 
-        assert_eq!(page_out_guest_memory(&gm).unwrap(), 6 * MIB);
+        assert_eq!(
+            page_out_guest_memory(&gm, |_| false).unwrap(),
+            PageOutReport {
+                advised_bytes: 6 * MIB,
+                skipped_bytes: 0
+            }
+        );
         // The contents survive: paged-out pages are faulted back in.
         assert_eq!(gm.read_obj::<u8>(GuestAddress(0)).unwrap(), 1);
         assert_eq!(gm.read_obj::<u8>(GuestAddress(16 * MIB)).unwrap(), 1);
+    }
+
+    #[test]
+    fn page_out_skips_the_regions_it_is_told_to() {
+        let gm = GuestMemory::from_ranges(&[
+            (GuestAddress(0), (2 * MIB) as usize),
+            (GuestAddress(16 * MIB), (4 * MIB) as usize),
+        ])
+        .unwrap();
+        let report = page_out_guest_memory(&gm, |start| start == 16 * MIB).unwrap();
+        assert_eq!(
+            report,
+            PageOutReport {
+                advised_bytes: 2 * MIB,
+                skipped_bytes: 4 * MIB
+            }
+        );
+    }
+
+    #[test]
+    fn hugetlb_zones_are_not_paged_out() {
+        let region = |start: u64| {
+            Arc::new(GuestRegion::from(
+                vm_memory::GuestRegionMmap::<AtomicBitmap>::from_range(
+                    GuestAddress(start),
+                    MIB as usize,
+                    None,
+                )
+                .unwrap(),
+            ))
+        };
+        let system = get_page_size();
+        let mut zones = MemoryZones::new();
+        for (id, hugepages, backing, start) in [
+            ("plain", false, system, 0),
+            ("huge", true, 2 * MIB, MIB),
+            // A hugetlbfs backing file without hugepages=on.
+            ("huge-file", false, 2 * MIB, 2 * MIB),
+        ] {
+            let mut zone = MemoryZone::new(false, hugepages, backing, false);
+            zone.regions.push(region(start));
+            zones.insert(id.to_string(), zone);
+        }
+        let skip = unpageable_region_starts(&zones);
+        assert_eq!(skip, HashSet::from([MIB, 2 * MIB]));
     }
 
     #[test]
@@ -6163,13 +6256,16 @@ mod tests {
         let file = snapshot_file(&[(0xab, len)]);
         let gm = private_file_mapping(file.as_file(), len);
         let mut byte = [0u8; 1];
-        for off in (0..len).step_by(page_size() as usize) {
+        for off in (0..len).step_by(get_page_size() as usize) {
             gm.read_slice(&mut byte, GuestAddress(off)).unwrap();
         }
         let before = gpa_rss(&gm, 0);
         assert!(before >= len / 2, "mapping not resident: {before}");
 
-        assert_eq!(page_out_guest_memory(&gm).unwrap(), len);
+        assert_eq!(
+            page_out_guest_memory(&gm, |_| false).unwrap().advised_bytes,
+            len
+        );
         let after = gpa_rss(&gm, 0);
         assert!(after < before, "rss {after} not below {before}");
     }

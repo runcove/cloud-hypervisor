@@ -6404,11 +6404,17 @@ mod common_parallel {
         let r = panic::catch_unwind(|| {
             guest.wait_vm_boot().unwrap();
 
-            // Refused while running.
-            assert!(!remote_command(&api_socket, "page-out", None));
+            // Refused with 409 while running.
+            let (ok, _, stderr) = remote_command_w_output(&api_socket, "page-out", None);
+            assert!(!ok);
+            assert!(String::from_utf8_lossy(&stderr).contains("Conflict"));
 
             assert!(remote_command(&api_socket, "pause", None));
-            assert!(remote_command(&api_socket, "page-out", None));
+            let (ok, stdout, _) = remote_command_w_output(&api_socket, "page-out", None);
+            assert!(ok);
+            let answer: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert!(answer["advised_bytes"].as_u64().unwrap() > 0);
+            assert_eq!(answer["skipped_bytes"].as_u64().unwrap(), 0);
 
             assert!(remote_command(&api_socket, "resume", None));
             guest.ssh_command("true").unwrap();

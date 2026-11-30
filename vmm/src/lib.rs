@@ -3305,17 +3305,21 @@ impl RequestHandler for Vmm {
     fn vm_page_out(&mut self) -> result::Result<Option<Vec<u8>>, VmError> {
         match self.vm {
             VmOwnership::Owned(ref vm) => {
-                let advised_bytes = vm.page_out()?;
-                serde_json::to_vec(&VmPageOutResponse { advised_bytes })
-                    .map(Some)
-                    .map_err(VmError::SerializeJson)
+                let report = vm.page_out()?;
+                serde_json::to_vec(&VmPageOutResponse {
+                    advised_bytes: report.advised_bytes,
+                    skipped_bytes: report.skipped_bytes,
+                })
+                .map(Some)
+                .map_err(VmError::SerializeJson)
             }
             VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
             VmOwnership::None => {
                 if self.vm_config.is_none() {
                     Err(VmError::VmNotCreated)
                 } else {
-                    Err(VmError::VmNotRunning)
+                    // Created but not booted: not paused either (409).
+                    Err(VmError::VmNotPaused)
                 }
             }
         }
@@ -3882,7 +3886,7 @@ pub(crate) mod tests {
         vmm.vm_create(create_dummy_vm_config()).unwrap();
 
         assert!(matches!(vmm.vm_pause(), Err(VmError::VmNotRunning)));
-        assert!(matches!(vmm.vm_page_out(), Err(VmError::VmNotRunning)));
+        assert!(matches!(vmm.vm_page_out(), Err(VmError::VmNotPaused)));
         assert!(matches!(vmm.vm_resume(), Err(VmError::VmNotRunning)));
         assert!(matches!(vmm.vm_power_button(), Err(VmError::VmNotRunning)));
         assert!(matches!(vmm.vm_shutdown(), Err(VmError::VmNotRunning)));
