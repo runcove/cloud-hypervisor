@@ -573,6 +573,41 @@ jobs:
             out/cloud-hypervisor-static-aarch64
             smoke/ch-smoke-checkpoint.tar.gz
 
+      # The Release's notes are the tag's message (a security advisory goes there,
+      # in the signed tag), then the attestation line. Dropped from the message:
+      # its first line, which is the title, and the signature block. The tag is
+      # read afresh, checked to be annotated and to name the built commit, and
+      # its text goes only into a file, never onto a command line.
+      - name: Write the Release's notes from the tag's message
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          FORK_SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$FORK_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the build job gave no commit id"; exit 1; }
+          case "$TAG" in *[!A-Za-z0-9._-]*|'') echo "::error::the build job gave no plain tag name"; exit 1 ;; esac
+          git init -q "$RUNNER_TEMP/tagnotes"
+          cd "$RUNNER_TEMP/tagnotes"
+          git fetch -q --no-tags --depth 1 --filter=tree:0 "https://github.com/${GITHUB_REPOSITORY}.git" "+refs/tags/$TAG:refs/tags/$TAG"
+          [ "$(git cat-file -t "refs/tags/$TAG")" = tag ] || { echo "::error::tag $TAG is not an annotated tag"; exit 1; }
+          now=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}")
+          [ "$now" = "$FORK_SHA" ] || { echo "::error::tag $TAG now names $now, but $FORK_SHA was built"; exit 1; }
+          # Tag object: headers, an empty line, then the message. Keep the message
+          # from its second line up to the signature block, without the empty
+          # lines around it.
+          git cat-file tag "refs/tags/$TAG" | awk '
+            !in_msg { if ($0 == "") in_msg = 1; next }
+            /^-----BEGIN (PGP|SSH) SIGNATURE-----$/ { exit }
+            !title_seen { title_seen = 1; next }
+            { if ($0 ~ /^[[:space:]]*$/) { if (n > 0) blanks++; next }
+              for (; blanks > 0; blanks--) print ""
+              n++; print }
+          ' > "$RUNNER_TEMP/tag-body.txt"
+          {
+            if [ -s "$RUNNER_TEMP/tag-body.txt" ]; then cat "$RUNNER_TEMP/tag-body.txt"; echo; fi
+            echo "Both binaries and the smoke checkpoint carry a build provenance attestation: gh attestation verify FILE --repo $GITHUB_REPOSITORY"
+          } > "$RUNNER_TEMP/release-notes.md"
+
       - name: Create the Release
         working-directory: out
         env:
@@ -582,6 +617,6 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$TAG" --verify-tag --title "$TAG" \
-            --notes "Both binaries and the smoke checkpoint carry a build provenance attestation: gh attestation verify FILE --repo $GH_REPO" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
             SHA256SUMS cloud-hypervisor-static-x86_64 cloud-hypervisor-static-aarch64 BUILDINFO THIRD-PARTY-NOTICES.txt \
             ../smoke/ch-smoke-checkpoint.tar.gz ../smoke/ch-smoke-checkpoint.tar.gz.sha256
