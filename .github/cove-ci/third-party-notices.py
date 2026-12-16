@@ -41,8 +41,9 @@ partial file, when:
     C, C++ or assembly source, header, object or library, or a symlink, in
     its package) has no NATIVE_CODE entry for exactly that version from
     crates.io, or a file its entry names is not there;
-  * a C or assembly file of zstd-sys holds a notice BUNDLED_NOTICES does not
-    list;
+  * a C or assembly file of zstd-sys holds a BSD-2-Clause or MIT notice (the
+    NOTICE_KINDS) BUNDLED_NOTICES does not list, or the folder of its entry
+    is missing or has a part that cannot be listed;
   * a file BUNDLED_NOTICES names holds no notice, or a mention of one this
     cannot cut out whole as a comment (the notice would go missing);
   * a crate is taken under MPL-2.0 from anywhere but crates.io (MPL-2.0
@@ -129,7 +130,10 @@ NATIVE_CODE = {
                  ("2.1.2+zstd.1.5.7", ("LICENSE.BSD-3-Clause", "zstd/LICENSE"),
                   "the zstd C library, compiled by its build script, taken under BSD-3-Clause")),
     "signal-hook": (("0.4.4", (), "src/low_level/extract.c is the crate's own code, under the crate's licence"),
-                    ("0.4.5", (), "src/low_level/extract.c is the crate's own code, under the crate's licence")),
+                    ("0.4.5", (), "src/low_level/extract.c is the crate's own code, under the crate's licence"),
+                    ("0.4.6", (), "src/low_level/extract.c is the crate's own code, under the crate's licence")),
+    "linux-raw-sys": (("0.12.1", (), "a -sys name only: Rust bindings generated from Linux's headers, "
+                                     "with no build script and no native file"),),
     "linux-loader": (("0.13.2", (), "the C++ under docs/ writes test fixtures and is never compiled in"),
                      ("0.14.0", (), "the C++ under docs/ writes test fixtures and is never compiled in")),
 }
@@ -165,8 +169,10 @@ NOTICE_KINDS = {
 }
 _ZSTD_NOTICES = (("BSD-2-Clause", tuple(f"zstd/lib/legacy/zstd_v0{n}.c" for n in range(1, 8))),
                  ("MIT", ("zstd/lib/dictBuilder/divsufsort.c", "zstd/lib/dictBuilder/divsufsort.h")))
+# Each entry is (version, kinds, folder): the folder of the package searched for
+# a notice in a file the entry does not list.
 BUNDLED_NOTICES = {
-    "zstd-sys": tuple((version, _ZSTD_NOTICES) for version in ("2.0.16+zstd.1.5.7", "2.1.0+zstd.1.5.7",
+    "zstd-sys": tuple((version, _ZSTD_NOTICES, "zstd") for version in ("2.0.16+zstd.1.5.7", "2.1.0+zstd.1.5.7",
                                                                 "2.1.2+zstd.1.5.7")),
 }
 # The toolchain's own notices. The Rust standard library's are one HTML page
@@ -188,8 +194,12 @@ class Refused(Exception):
 
 def satisfied(expression, have):
     """Whether the SPDX `expression` is met by the licence ids in `have`.
-    AND binds tighter than OR; `/` is cargo's old spelling of OR. Anything
-    this does not understand (WITH, a stray token) raises ValueError."""
+    AND binds tighter than OR; `/` is cargo's old spelling of OR. `A WITH B`
+    is ONE term, met only when the exact string "A WITH B" is in `have`: an
+    exception is a different grant, so the bare `A` never meets it. Anything
+    this does not understand (a stray token, WITH at the start or after a
+    bracket, with no exception id after it, or twice in a row) raises
+    ValueError."""
     tokens = re.findall(r"\(|\)|/|[A-Za-z0-9.+-]+", expression)
     if "".join(tokens) != re.sub(r"\s+", "", expression) or not tokens:
         raise ValueError(f"cannot read the licence expression {expression!r}")
@@ -212,7 +222,14 @@ def satisfied(expression, have):
             raise ValueError(f"cannot read the licence expression {expression!r}")
         pos += 1
         if peek() == "WITH":
-            raise ValueError(f"{expression!r} uses WITH, which this does not handle")
+            pos += 1
+            exception = peek()
+            if exception is None or exception in ("(", ")", "/", "AND", "OR", "WITH"):
+                raise ValueError(f"cannot read the licence expression {expression!r}")
+            pos += 1
+            if peek() == "WITH":
+                raise ValueError(f"cannot read the licence expression {expression!r}")
+            return f"{tok} WITH {exception}" in have
         return tok in have
 
     def both():
@@ -357,12 +374,22 @@ def bundled_notices(directory, rels, problems, label, kind):
     return list(seen.items())
 
 
-def unlisted_notice_files(directory, listed, problems, label):
-    """A problem for each C or assembly file under directory/zstd that holds
+def unlisted_notice_files(directory, folder, listed, problems, label):
+    """A problem for each C or assembly file under directory/folder that holds
     the opening words of a NOTICE_KINDS licence and is not in `listed`, so a
-    new source file with a notice cannot go unreported."""
+    new source file with a notice cannot go unreported. A folder that is not
+    there, or one that cannot be listed, is a problem too, never "nothing
+    found"."""
     openings = tuple(k[0] for k in NOTICE_KINDS.values())
-    for top, dirs, names in os.walk(os.path.join(directory, "zstd")):
+    top_path = os.path.join(directory, folder)
+    if not os.path.isdir(top_path):
+        problems.append(f"{label}: {folder} could not be searched for notices (not a folder)")
+        return
+
+    def unreadable(error):
+        where = os.path.relpath(error.filename, directory) if error.filename else folder
+        problems.append(f"{label}: {where} could not be searched for notices ({type(error).__name__})")
+    for top, _, names in os.walk(top_path, onerror=unreadable):
         for name in sorted(names):
             path = os.path.join(top, name)
             rel = os.path.relpath(path, directory)
@@ -622,7 +649,7 @@ def build(about, src, rust_doc, rustc_version, zig_dir, zig_version):
                 problems.append(f"{label}: BUNDLED_NOTICES in third-party-notices.py has no entry for this "
                                 f"version: look at the notices its sources carry, then list them")
             elif carried:
-                unlisted_notice_files(d, {r for _, rels in carried[1] for r in rels}, problems, label)
+                unlisted_notice_files(d, carried[2], {r for _, rels in carried[1] for r in rels}, problems, label)
                 for kind, rels in carried[1]:
                     blocks = bundled_notices(d, rels, problems, label, kind)
                     if blocks:
