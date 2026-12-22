@@ -117,8 +117,9 @@ paths:
       summary: Ask the kernel to reclaim the guest memory of a paused VM instance.
       description: >
         Advises the kernel (MADV_PAGEOUT) over the guest memory regions only,
-        never the VMM's own memory. The request takes no body. The pages are
-        written to the host's swap, if there is any, with their contents.
+        never the VMM's own memory. The request takes no body. Anonymous pages
+        are written to the host's swap, if there is any, with their contents;
+        file-backed pages are written back to their file or dropped.
         Zones backed by hugetlb pages cannot be paged out by the kernel and
         are skipped up front; their size is reported in skipped_bytes.
         The call holds the memory manager lock and can take seconds on a

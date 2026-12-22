@@ -696,6 +696,16 @@ impl VmOwnership {
     }
 }
 
+/// Why a page-out is refused when the VMM holds no VM: there is no config
+/// (404), or the VM is created but not booted, so it is not paused (409).
+fn page_out_refusal(has_vm_config: bool) -> VmError {
+    if has_vm_config {
+        VmError::VmNotPaused
+    } else {
+        VmError::VmNotCreated
+    }
+}
+
 /// Action to take when the guest requests shutdown.
 #[derive(Default, Clone, Copy)]
 pub enum GuestShutdownAction {
@@ -3314,14 +3324,7 @@ impl RequestHandler for Vmm {
                 .map_err(VmError::SerializeJson)
             }
             VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
-            VmOwnership::None => {
-                if self.vm_config.is_none() {
-                    Err(VmError::VmNotCreated)
-                } else {
-                    // Created but not booted: not paused either (409).
-                    Err(VmError::VmNotPaused)
-                }
-            }
+            VmOwnership::None => Err(page_out_refusal(self.vm_config.is_some())),
         }
     }
 
@@ -3871,6 +3874,15 @@ pub(crate) mod tests {
         let info = serde_json::to_value(&info).unwrap();
         assert_eq!(info["restoring"], serde_json::Value::Bool(true));
         assert_eq!(info["restore_failed"], serde_json::Value::Bool(false));
+    }
+
+    // Unlike the lifecycle test below, this needs no /dev/kvm. The 409 for
+    // VmNotPaused is checked in api::http::tests.
+    #[test]
+    fn test_page_out_is_refused_while_the_vm_is_not_booted() {
+        assert!(matches!(page_out_refusal(false), VmError::VmNotCreated));
+        // Created but not booted: not paused either, so 409 and not 500.
+        assert!(matches!(page_out_refusal(true), VmError::VmNotPaused));
     }
 
     #[test]
