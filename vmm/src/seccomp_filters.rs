@@ -1667,8 +1667,9 @@ mod tests {
 
     /// The VMM thread keeps its own openat rule, which the read-only rule
     /// does not replace: a snapshot's create_new open
-    /// (O_RDWR | O_CREAT | O_EXCL), a truncating open, a pmem backing file's
-    /// O_TMPFILE open, and a Landlock rule's O_PATH open are allowed.
+    /// (O_RDWR | O_CREAT | O_EXCL), its open of a file the caller made, a
+    /// truncating open, a pmem backing file's O_TMPFILE open, and a Landlock
+    /// rule's O_PATH open are allowed.
     #[cfg(feature = "kvm")]
     #[test]
     fn test_vmm_openat_allows_writes() {
@@ -1682,6 +1683,11 @@ mod tests {
                     "create_new",
                     c_path(&created),
                     libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                ),
+                (
+                    "existing file",
+                    c_path(&created),
+                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
                 ),
                 (
                     "truncate",
