@@ -265,10 +265,13 @@ pub trait Transportable: Pausable + Snapshottable {
     /// * `snapshot` - The migratable component snapshot to send.
     /// * `destination_url` - The destination URL to send the snapshot to. This
     ///   could be an HTTP endpoint, a TCP address or a local file.
+    /// * `into_existing_files` - Write into files the caller has made at a
+    ///   local destination, instead of creating them.
     fn send(
         &self,
         _snapshot: &Snapshot,
         _destination_url: &str,
+        _into_existing_files: bool,
     ) -> result::Result<(), MigratableError> {
         Ok(())
     }

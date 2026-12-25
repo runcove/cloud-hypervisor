@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::fs::File;
-use std::io::Read;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::result;
 
 use anyhow::{Context, anyhow};
@@ -36,6 +37,42 @@ pub fn url_to_path(url: &str) -> result::Result<PathBuf, MigratableError> {
     }
 
     Ok(path)
+}
+
+/// Open one of a snapshot's files for writing.
+///
+/// By default the file must not exist and is created, so a snapshot never
+/// replaces an older one. With `into_existing_file` the caller has made the
+/// file and nothing is created. It must be a regular file, not reached through
+/// a symbolic link, and empty: what an older snapshot has written is refused
+/// here too.
+pub fn open_snapshot_file(path: &Path, into_existing_file: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    if !into_existing_file {
+        return options.create_new(true).open(path);
+    }
+
+    // O_NONBLOCK has no effect on a regular file, and anything else is refused
+    // below without waiting for it.
+    let file = options
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Not a regular file",
+        ));
+    }
+    if metadata.len() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "The file is not empty",
+        ));
+    }
+
+    Ok(file)
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
@@ -98,4 +135,99 @@ pub fn get_vm_snapshot(snapshot: &Snapshot) -> result::Result<VmSnapshot, Migrat
     Err(MigratableError::Restore(anyhow!(
         "Could not find VM config snapshot section"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    use vmm_sys_util::tempdir::TempDir;
+
+    use super::*;
+
+    fn dir() -> TempDir {
+        TempDir::new_with_prefix("/tmp/ch-snapshot-file-").unwrap()
+    }
+
+    #[test]
+    fn test_snapshot_file_is_created_by_default() {
+        let dir = dir();
+        let path = dir.as_path().join(SNAPSHOT_STATE_FILE);
+
+        open_snapshot_file(&path, false)
+            .unwrap()
+            .write_all(b"state")
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"state");
+    }
+
+    #[test]
+    fn test_snapshot_file_that_exists_is_refused_by_default() {
+        let dir = dir();
+        let path = dir.as_path().join(SNAPSHOT_STATE_FILE);
+
+        for content in ["", "older"] {
+            fs::write(&path, content).unwrap();
+            let e = open_snapshot_file(&path, false).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn test_snapshot_goes_into_an_existing_file() {
+        let dir = dir();
+        let path = dir.as_path().join(SNAPSHOT_STATE_FILE);
+        fs::write(&path, "").unwrap();
+        // Another name for the same file shows that it was not replaced.
+        let other = dir.as_path().join("other");
+        fs::hard_link(&path, &other).unwrap();
+
+        let mut file = open_snapshot_file(&path, true).unwrap();
+        file.set_len(8).unwrap();
+        file.write_all(b"state").unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"state\0\0\0");
+    }
+
+    #[test]
+    fn test_snapshot_into_a_missing_file_is_refused() {
+        let dir = dir();
+        let path = dir.as_path().join(SNAPSHOT_STATE_FILE);
+
+        let e = open_snapshot_file(&path, true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_snapshot_never_overwrites_an_older_one() {
+        let dir = dir();
+        let path = dir.as_path().join(SNAPSHOT_STATE_FILE);
+        fs::write(&path, "older").unwrap();
+
+        let e = open_snapshot_file(&path, true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"older");
+    }
+
+    #[test]
+    fn test_snapshot_into_an_existing_file_follows_no_link() {
+        let dir = dir();
+        let path = dir.as_path().join(SNAPSHOT_STATE_FILE);
+        let target = dir.as_path().join("target");
+        fs::write(&target, "").unwrap();
+        symlink(&target, &path).unwrap();
+
+        let e = open_snapshot_file(&path, true).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP));
+    }
+
+    #[test]
+    fn test_snapshot_goes_only_into_a_regular_file() {
+        // /dev/null can be opened for writing and has a length of zero.
+        let e = open_snapshot_file(Path::new("/dev/null"), true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
 }

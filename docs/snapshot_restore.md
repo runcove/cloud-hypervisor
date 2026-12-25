@@ -60,6 +60,27 @@ be needed.
 `state.json` contains the virtual machine state. It is used to restore each
 component in the state it was left before the snapshot occurred.
 
+### Snapshot into files that exist already
+
+Cloud Hypervisor creates the three files, and refuses the snapshot if one of
+them is there already. When it may write files but not create them in that
+directory, the caller can make them first and ask for them to be used, with the
+field `into_existing_files` of `vm.snapshot`:
+
+```bash
+(umask 077 && touch /home/foo/snapshot/{config.json,state.json,memory-ranges})
+curl --unix-socket /tmp/cloud-hypervisor.sock -X PUT \
+    -H 'Content-Type: application/json' \
+    -d '{"destination_url": "file:///home/foo/snapshot", "into_existing_files": true}' \
+    http://localhost/api/v1/vm.snapshot
+```
+
+All three files must be there, and each must be an empty regular file and not a
+symbolic link, so an older snapshot is never overwritten. The files keep their
+owner and permissions. `memory-ranges` will hold the guest's memory, so make
+them in a directory where nobody else can put files, and readable by nobody
+else. After a failed snapshot, empty the files before the next try.
+
 ## Restore a Cloud Hypervisor VM
 
 Given that one has access to an existing snapshot in `/home/foo/snapshot`,

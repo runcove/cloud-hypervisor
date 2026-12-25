@@ -1761,6 +1761,14 @@ components:
       properties:
         destination_url:
           type: string
+        into_existing_files:
+          type: boolean
+          default: false
+          description: >
+            Write into the files config.json, state.json and memory-ranges
+            that the caller has made in the destination directory, instead of
+            creating them. Each must be an empty regular file and not a
+            symbolic link. Without it a file that exists already is an error.
 
     VmCoredumpData:
       type: object
