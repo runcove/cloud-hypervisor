@@ -14,7 +14,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(feature = "fw_cfg")]
 use std::ffi;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
+use std::fs::OpenOptions;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::num::Wrapping;
 use std::ops::Deref;
@@ -110,7 +112,9 @@ use crate::memory_manager::{
 };
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use crate::migration::url_to_file;
-use crate::migration::{SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE, get_vm_snapshot, url_to_path};
+use crate::migration::{
+    SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE, get_vm_snapshot, open_snapshot_file, url_to_path,
+};
 #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
 use crate::sev::MeasuredBootInfo;
 use crate::util::flatten_error_chain_to_string;
@@ -3616,18 +3620,16 @@ impl Transportable for Vm {
         &self,
         snapshot: &Snapshot,
         destination_url: &str,
+        into_existing_files: bool,
     ) -> result::Result<(), MigratableError> {
         let mut snapshot_config_path = url_to_path(destination_url)?;
         snapshot_config_path.push(SNAPSHOT_CONFIG_FILE);
 
         // Create the snapshot config file
-        let mut snapshot_config_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(snapshot_config_path)
-            .context("Error creating VM config snapshot file")
-            .map_err(MigratableError::MigrateSend)?;
+        let mut snapshot_config_file =
+            open_snapshot_file(&snapshot_config_path, into_existing_files)
+                .context("Error creating VM config snapshot file")
+                .map_err(MigratableError::MigrateSend)?;
 
         // Serialize and write the snapshot config
         let vm_config = serde_json::to_string(self.config.lock().unwrap().deref())
@@ -3643,11 +3645,7 @@ impl Transportable for Vm {
         snapshot_state_path.push(SNAPSHOT_STATE_FILE);
 
         // Create the snapshot state file
-        let mut snapshot_state_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(snapshot_state_path)
+        let mut snapshot_state_file = open_snapshot_file(&snapshot_state_path, into_existing_files)
             .context("Error creating VM state snapshot file")
             .map_err(MigratableError::MigrateSend)?;
 
@@ -3663,10 +3661,11 @@ impl Transportable for Vm {
 
         // Tell the memory manager to also send/write its own snapshot.
         if let Some(memory_manager_snapshot) = snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
-            self.memory_manager
-                .lock()
-                .unwrap()
-                .send(&memory_manager_snapshot.clone(), destination_url)?;
+            self.memory_manager.lock().unwrap().send(
+                &memory_manager_snapshot.clone(),
+                destination_url,
+                into_existing_files,
+            )?;
         } else {
             return Err(MigratableError::Restore(anyhow!(
                 "Missing memory manager snapshot"

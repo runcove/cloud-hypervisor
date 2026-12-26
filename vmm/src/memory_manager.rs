@@ -58,7 +58,7 @@ use crate::coredump::{
     CoredumpMemoryRegion, CoredumpMemoryRegions, DumpState, GuestDebuggableError,
 };
 use crate::migration::transport::SocketStream;
-use crate::migration::url_to_path;
+use crate::migration::{open_snapshot_file, url_to_path};
 use crate::sparse::{copy_region, copy_region_dense, next_data_extent, write_region_sparse};
 use crate::uffd::{
     self, FileUffdMemorySource, SocketUffdMemorySource, Uffd, UffdMemorySource, UffdRange,
@@ -4079,6 +4079,7 @@ impl Transportable for MemoryManager {
         &self,
         _snapshot: &Snapshot,
         destination_url: &str,
+        into_existing_files: bool,
     ) -> result::Result<(), MigratableError> {
         if self.snapshot_memory_ranges.is_empty() {
             return Ok(());
@@ -4087,11 +4088,7 @@ impl Transportable for MemoryManager {
         let mut memory_file_path = url_to_path(destination_url)?;
         memory_file_path.push(String::from(SNAPSHOT_FILENAME));
 
-        let mut memory_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&memory_file_path)
+        let mut memory_file = open_snapshot_file(&memory_file_path, into_existing_files)
             .with_context(|| format!("Error creating memory snapshot file {memory_file_path:?}"))
             .map_err(MigratableError::MigrateSend)?;
 

@@ -2626,7 +2626,11 @@ impl RequestHandler for Vmm {
         }
     }
 
-    fn vm_snapshot(&mut self, destination_url: &str) -> result::Result<(), VmError> {
+    fn vm_snapshot(
+        &mut self,
+        destination_url: &str,
+        into_existing_files: bool,
+    ) -> result::Result<(), VmError> {
         match self.vm {
             VmOwnership::Owned(ref mut vm) => {
                 // A failed fill keeps refusing, with its own error: pages
@@ -2645,7 +2649,7 @@ impl RequestHandler for Vmm {
                 vm.snapshot()
                     .map_err(VmError::Snapshot)
                     .and_then(|snapshot| {
-                        vm.send(&snapshot, destination_url)
+                        vm.send(&snapshot, destination_url, into_existing_files)
                             .map_err(VmError::SnapshotSend)
                     })
             }

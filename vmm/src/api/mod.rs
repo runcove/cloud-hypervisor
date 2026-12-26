@@ -279,6 +279,11 @@ pub struct VmRemoveDeviceData {
 pub struct VmSnapshotConfig {
     /// The snapshot destination URL
     pub destination_url: String,
+    /// Write into the empty files the caller has made in the destination
+    /// directory, instead of creating them. Without it a file that exists
+    /// already is an error.
+    #[serde(default)]
+    pub into_existing_files: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize, Default, Debug)]
@@ -904,7 +909,11 @@ pub trait RequestHandler {
 
     fn vm_resume(&mut self) -> Result<(), VmError>;
 
-    fn vm_snapshot(&mut self, destination_url: &str) -> Result<(), VmError>;
+    fn vm_snapshot(
+        &mut self,
+        destination_url: &str,
+        into_existing_files: bool,
+    ) -> Result<(), VmError>;
 
     fn vm_restore(&mut self, restore_cfg: RestoreConfig) -> Result<(), VmError>;
 
@@ -2142,7 +2151,7 @@ impl ApiAction for VmSnapshot {
             info!("API request event: VmSnapshot {config:?}");
 
             let response = vmm
-                .vm_snapshot(&config.destination_url)
+                .vm_snapshot(&config.destination_url, config.into_existing_files)
                 .map_err(ApiError::VmSnapshot)
                 .map(|_| ApiResponsePayload::Empty);
 
@@ -2711,6 +2720,19 @@ mod tests {
         .unwrap();
         assert!(data.preserve_source);
         assert_eq!(data.effective_memory_mode(), MigrationMode::MemFDs);
+    }
+
+    #[test]
+    fn test_vm_snapshot_config_creates_its_files_unless_asked() {
+        let config: VmSnapshotConfig =
+            serde_json::from_str(r#"{"destination_url": "file:///tmp/snapshot"}"#).unwrap();
+        assert!(!config.into_existing_files);
+
+        let config: VmSnapshotConfig = serde_json::from_str(
+            r#"{"destination_url": "file:///tmp/snapshot", "into_existing_files": true}"#,
+        )
+        .unwrap();
+        assert!(config.into_existing_files);
     }
 
     #[test]
