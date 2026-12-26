@@ -128,6 +128,9 @@ NATIVE_CODE = {
                  ("2.1.0+zstd.1.5.7", ("LICENSE.BSD-3-Clause", "zstd/LICENSE"),
                   "the zstd C library, compiled by its build script, taken under BSD-3-Clause"),
                  ("2.1.2+zstd.1.5.7", ("LICENSE.BSD-3-Clause", "zstd/LICENSE"),
+                  "the zstd C library, compiled by its build script, taken under BSD-3-Clause"),
+                 # 2.2.0 also ships LICENSE.BSD-2-Clause and declares BSD-3-Clause AND BSD-2-Clause.
+                 ("2.2.0+zstd.1.6.0", ("LICENSE.BSD-3-Clause", "LICENSE.BSD-2-Clause", "zstd/LICENSE"),
                   "the zstd C library, compiled by its build script, taken under BSD-3-Clause")),
     "signal-hook": (("0.4.4", (), "src/low_level/extract.c is the crate's own code, under the crate's licence"),
                     ("0.4.5", (), "src/low_level/extract.c is the crate's own code, under the crate's licence"),
@@ -173,7 +176,7 @@ _ZSTD_NOTICES = (("BSD-2-Clause", tuple(f"zstd/lib/legacy/zstd_v0{n}.c" for n in
 # a notice in a file the entry does not list.
 BUNDLED_NOTICES = {
     "zstd-sys": tuple((version, _ZSTD_NOTICES, "zstd") for version in ("2.0.16+zstd.1.5.7", "2.1.0+zstd.1.5.7",
-                                                                "2.1.2+zstd.1.5.7")),
+                                                                "2.1.2+zstd.1.5.7", "2.2.0+zstd.1.6.0")),
 }
 # The toolchain's own notices. The Rust standard library's are one HTML page
 # in the toolchain (it names every crate std is built from, with its notices);
