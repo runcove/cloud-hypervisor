@@ -195,14 +195,23 @@ pub(crate) fn unregister(fd: BorrowedFd<'_>, addr: u64, len: u64) -> Result<(), 
 
 /// Resolve a page fault by copying data into the faulted address.
 pub(crate) fn copy(fd: BorrowedFd<'_>, dst: u64, src: *const u8, len: u64) -> Result<(), Error> {
-    let mut cp = UffdioCopy {
-        dst,
-        src: src as u64,
-        len,
-        mode: 0,
-        copy: 0,
-    };
-    loop {
+    copy_run(fd, dst, src, len).1
+}
+
+/// Copy `len` bytes, one page or more, to `dst`. The kernel installs the
+/// pages in order and stops at the first it cannot install, such as one
+/// already present (`EEXIST`), which it leaves as it is. Returns how many
+/// bytes were installed, also when that is not all of them, and the error
+/// that stopped the copy.
+fn copy_run(fd: BorrowedFd<'_>, dst: u64, src: *const u8, len: u64) -> (u64, Result<(), Error>) {
+    copy_in_steps(len, |done| {
+        let mut cp = UffdioCopy {
+            dst: dst + done,
+            src: src as u64 + done,
+            len: len - done,
+            mode: 0,
+            copy: 0,
+        };
         // SAFETY: `cp` is a valid, correctly-sized struct for this ioctl.
         let ret = unsafe {
             libc::ioctl(
@@ -211,16 +220,41 @@ pub(crate) fn copy(fd: BorrowedFd<'_>, dst: u64, src: *const u8, len: u64) -> Re
                 &mut cp,
             )
         };
-        if ret >= 0 {
-            return Ok(());
-        }
+        let result = if ret < 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        (cp.copy, result)
+    })
+}
 
-        let error = Error::last_os_error();
+/// Repeat `step`, a `UFFDIO_COPY` of what is left after the bytes already
+/// installed, until all `len` bytes are in or it fails. It returns the
+/// ioctl's `copy` field and result. A copy cut short fails with `EAGAIN` and
+/// the bytes it installed in `copy`: the next one goes on after them, and
+/// reports the error that cut this one short if it still stands. `EAGAIN`
+/// with nothing installed is tried again.
+fn copy_in_steps(
+    len: u64,
+    mut step: impl FnMut(u64) -> (i64, Result<(), Error>),
+) -> (u64, Result<(), Error>) {
+    let mut done = 0;
+    while done < len {
+        let (copied, result) = step(done);
+        let Err(error) = result else {
+            return (len, Ok(()));
+        };
         if error.raw_os_error() != Some(libc::EAGAIN) {
-            return Err(error);
+            return (done, Err(error));
         }
-        thread::yield_now();
+        // Negative or zero when nothing was installed.
+        match u64::try_from(copied) {
+            Ok(copied) if copied > 0 => done += copied,
+            _ => thread::yield_now(),
+        }
     }
+    (done, Ok(()))
 }
 
 /// Allocate a zero-filled buffer to resolve UFFD faults with.
@@ -1308,6 +1342,57 @@ mod tests {
         assert!(source.kernel_read_ahead);
         assert!(!source.in_hole(PAGE, PAGE));
         assert_eq!(source.extent, None);
+    }
+
+    // A copy of 16 pages whose steps give the `copy` field and errno that
+    // `steps` lists, in turn. Returns what copy_in_steps does, in pages and as
+    // an errno, and the page each step started at.
+    fn copy_steps(steps: &[(i64, i32)]) -> ((u64, Option<i32>), Vec<u64>) {
+        let mut steps = steps.iter();
+        let mut starts = Vec::new();
+        let (done, result) = copy_in_steps(16 * PAGE, |done| {
+            starts.push(done / PAGE);
+            let &(copied, errno) = steps.next().expect("copied on after it was done");
+            let result = match errno {
+                0 => Ok(()),
+                errno => Err(Error::from_raw_os_error(errno)),
+            };
+            (copied, result)
+        });
+        assert_eq!(steps.next(), None, "stopped early");
+        let errno = result.err().and_then(|e| e.raw_os_error());
+        ((done / PAGE, errno), starts)
+    }
+
+    #[test]
+    fn copy_goes_on_after_a_partial_copy() {
+        const P: i64 = PAGE as i64;
+        let eagain = libc::EAGAIN;
+        // All at once.
+        assert_eq!(copy_steps(&[(16 * P, 0)]), ((16, None), vec![0]));
+        // Cut short twice: each copy goes on after the pages already in.
+        assert_eq!(
+            copy_steps(&[(5 * P, eagain), (P, eagain), (10 * P, 0)]),
+            ((16, None), vec![0, 5, 6])
+        );
+        // Nothing installed: the same copy again. The kernel leaves `copy`
+        // alone or sets it to the error.
+        assert_eq!(
+            copy_steps(&[(0, eagain), (i64::from(-eagain), eagain), (16 * P, 0)]),
+            ((16, None), vec![0, 0, 0])
+        );
+        // Cut short by a present page: the pages before it count.
+        assert_eq!(
+            copy_steps(&[(5 * P, eagain), (i64::from(-libc::EEXIST), libc::EEXIST)]),
+            ((5, Some(libc::EEXIST)), vec![0, 5])
+        );
+        // The first page is present, or the copy fails outright.
+        for errno in [libc::EEXIST, libc::ENOMEM] {
+            assert_eq!(
+                copy_steps(&[(i64::from(-errno), errno)]),
+                ((0, Some(errno)), vec![0])
+            );
+        }
     }
 
     // Pages of `file` in the page cache, of the `pages` pages from 0.
