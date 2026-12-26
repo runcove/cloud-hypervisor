@@ -15,6 +15,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Error, Read};
+use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
@@ -309,6 +310,34 @@ impl UffdRange {
         (page_addr >= self.host_addr && page_addr < self.host_addr + self.length)
             .then(|| (page_addr - self.host_addr) / self.page_size)
     }
+
+    /// The pages to resolve with a fault on `page_idx`: the pages next to it,
+    /// on both sides, up to the first one `served`, the end of the range, or
+    /// the end of the block of `around` bytes it is in. Blocks are counted
+    /// from the start of the range, so that faults in order, up or down, each
+    /// bring in a whole block. It is `page_idx` alone where `around` is not
+    /// more than one page, as with huge pages.
+    ///
+    /// A served page is present, or the guest discarded it and it must come
+    /// back as zeroes: neither is to be resolved again here.
+    pub(crate) fn fault_window(
+        &self,
+        page_idx: u64,
+        around: u64,
+        served: impl Fn(u64) -> bool,
+    ) -> Range<u64> {
+        let pages = (around / self.page_size).max(1);
+        let block_start = page_idx - page_idx % pages;
+        let block_end = (block_start + pages).min(self.num_pages());
+        let mut window = page_idx..page_idx + 1;
+        while window.start > block_start && !served(window.start - 1) {
+            window.start -= 1;
+        }
+        while window.end < block_end && !served(window.end) {
+            window.end += 1;
+        }
+        window
+    }
 }
 
 /// A userfaultfd and the ranges registered in it, at the addresses they are
@@ -362,6 +391,21 @@ pub(crate) trait UffdMemorySource: Send {
         page_idx: u64,
     ) -> Result<(), io::Error>;
 
+    /// Resolve `page_idx` as `resolve` does, then what the source chooses of
+    /// the other pages of `window`, none of them served, and pass each run of
+    /// those it installed to `installed`. Fails only if `page_idx` does. A
+    /// source that asks a peer for each page resolves no other page.
+    fn resolve_around(
+        &mut self,
+        uffd_fd: BorrowedFd<'_>,
+        range: &UffdRange,
+        page_idx: u64,
+        _window: Range<u64>,
+        _installed: &mut dyn FnMut(Range<u64>),
+    ) -> Result<(), io::Error> {
+        self.resolve(uffd_fd, range, page_idx)
+    }
+
     fn requires_uffd_minor_mode(&self) -> bool;
 }
 
@@ -405,10 +449,13 @@ pub(crate) struct FileUffdMemorySource {
     /// source reads ahead itself.
     kernel_read_ahead: bool,
     /// What the source did, logged when it is dropped: lseek calls made,
-    /// pages resolved with zeroes as holes, and pages read from the file.
+    /// pages resolved with zeroes as holes, and pages read from the file,
+    /// then the pages of each kind installed along with one of those.
     lookups: u64,
     hole_pages: u64,
     read_pages: u64,
+    hole_neighbours: u64,
+    read_neighbours: u64,
 }
 
 /// `[start, end)` offsets of a file, all of it a hole or all of it data.
@@ -434,6 +481,8 @@ impl FileUffdMemorySource {
             lookups: 0,
             hole_pages: 0,
             read_pages: 0,
+            hole_neighbours: 0,
+            read_neighbours: 0,
         };
         source.set_kernel_read_ahead(false);
         source
@@ -574,6 +623,96 @@ impl FileUffdMemorySource {
         pos.saturating_add(len) <= hole_end
     }
 
+    /// The pages of `window` next to `page_idx` that are of its kind, and
+    /// whether that is a hole: all of them wholly inside holes, or all of them
+    /// read from the file. Where holes cannot be looked up, every page is
+    /// read from the file. Leaves `extent` at the extent of `page_idx`.
+    fn same_kind(
+        &mut self,
+        range: &UffdRange,
+        page_idx: u64,
+        window: &Range<u64>,
+    ) -> (Range<u64>, bool) {
+        // Walked upwards, as holes are looked up: a lookup is needed only for
+        // each extent that starts in the window, and one for its first page.
+        let mut start = window.start;
+        let mut hole = self.in_hole(range.page_source_offset(start), range.page_size);
+        for idx in window.start + 1..=page_idx {
+            let next = self.in_hole(range.page_source_offset(idx), range.page_size);
+            if next != hole {
+                start = idx;
+                hole = next;
+            }
+        }
+        if !self.seek_holes {
+            return (start..window.end, hole);
+        }
+        // The extent says how far up its kind goes, without another lookup,
+        // which would replace it.
+        let pos = range.page_source_offset(page_idx);
+        let end = self
+            .extent
+            .filter(|e| e.hole == hole && e.start < pos + range.page_size && pos < e.end)
+            .map_or(0, |e| page_idx + (e.end - pos) / range.page_size)
+            .clamp(page_idx + 1, window.end);
+        (start..end, hole)
+    }
+
+    /// Installs the pages `run`, all of them holes or all of them read from
+    /// the file, and passes those installed to `installed`. It stops at the
+    /// first page that is already present, which keeps its content. No fault
+    /// waits for these pages, so a failure is not an error: a page left out
+    /// is resolved, or its error reported, when it is faulted itself.
+    fn resolve_neighbours(
+        &mut self,
+        uffd_fd: BorrowedFd<'_>,
+        range: &UffdRange,
+        run: &Range<u64>,
+        hole: bool,
+        installed: &mut dyn FnMut(Range<u64>),
+    ) {
+        if run.is_empty() {
+            return;
+        }
+        let addr = range.page_addr(run.start);
+        let len = (run.end - run.start) * range.page_size;
+        let src = if hole {
+            if self.zeroes.len() < len as usize {
+                self.zeroes.resize(len as usize, 0);
+            }
+            self.zeroes.as_ptr()
+        } else {
+            if self.buf.len() < len as usize {
+                self.buf.resize(len as usize, 0);
+            }
+            let file_pos = range.page_source_offset(run.start);
+            if let Err(e) = self
+                .file
+                .read_exact_at(&mut self.buf[..len as usize], file_pos)
+            {
+                log::debug!("UFFD restore: no pages read around a fault at {file_pos:#x}: {e}");
+                return;
+            }
+            self.buf.as_ptr()
+        };
+        let (copied, result) = copy_run(uffd_fd, addr, src, len);
+        if let Err(e) = result
+            && e.raw_os_error() != Some(libc::EEXIST)
+        {
+            log::debug!("UFFD restore: {copied:#x} of {len:#x} bytes copied at {addr:#x}: {e}");
+        }
+        let pages = copied / range.page_size;
+        if pages == 0 {
+            return;
+        }
+        if hole {
+            self.hole_neighbours += pages;
+        } else {
+            self.read_neighbours += pages;
+        }
+        installed(run.start..run.start + pages);
+    }
+
     /// Asks the kernel to read the file ahead of a read of `len` bytes at
     /// `pos`, never past the end of the data extent `pos` is in. A read that
     /// does not follow on from the last one asks for nothing more, so that
@@ -645,6 +784,14 @@ impl FileUffdMemorySource {
     }
 }
 
+/// How much guest memory one fault brings in at most: the block of this size
+/// around the faulting page, as far as `UffdRange::fault_window` and
+/// `FileUffdMemorySource` take it. One page or less serves each fault with its
+/// own page alone. More saves faults, each of which stops a vCPU, for memory
+/// the guest may never use: a hole brought in takes a page of zeroes, which a
+/// later snapshot then holds as data.
+pub(crate) const FAULT_AROUND: u64 = 64 << 10;
+
 /// The first window the source asks the kernel to read, when a read follows
 /// on from one that did not.
 const READ_AHEAD_MIN: u64 = 64 << 10;
@@ -677,15 +824,42 @@ impl UffdMemorySource for FileUffdMemorySource {
         range: &UffdRange,
         page_idx: u64,
     ) -> Result<(), io::Error> {
+        self.resolve_around(
+            uffd_fd,
+            range,
+            page_idx,
+            page_idx..page_idx + 1,
+            &mut |_| {},
+        )
+    }
+
+    /// The faulting page is installed on its own first, so that the vCPU
+    /// waiting for it does not wait for the others, and no page around it can
+    /// fail the fault. A fault on data brings in only data and a fault in a
+    /// hole only holes: the guest touching one says little about the other,
+    /// and data beside a hole must not cost memory for the hole.
+    fn resolve_around(
+        &mut self,
+        uffd_fd: BorrowedFd<'_>,
+        range: &UffdRange,
+        page_idx: u64,
+        window: Range<u64>,
+        installed: &mut dyn FnMut(Range<u64>),
+    ) -> Result<(), io::Error> {
         let page_size = range.page_size as usize;
         let page_addr = range.page_addr(page_idx);
         let file_pos = range.page_source_offset(page_idx);
+        let (pages, hole) = self.same_kind(range, page_idx, &window);
+        let neighbours = [pages.start..page_idx, page_idx + 1..pages.end];
 
-        if self.in_hole(file_pos, range.page_size) {
+        if hole {
             // A copied page of zeroes, private to this VM like every page it
             // touches, rather than the zero page every process shares.
             copy_zeroes(uffd_fd, range, page_idx, &mut self.zeroes)?;
             self.hole_pages += 1;
+            for run in &neighbours {
+                self.resolve_neighbours(uffd_fd, range, run, hole, installed);
+            }
             return Ok(());
         }
 
@@ -706,11 +880,19 @@ impl UffdMemorySource for FileUffdMemorySource {
             }
             Err(e) => return Err(e),
         }
+        for run in &neighbours {
+            self.resolve_neighbours(uffd_fd, range, run, hole, installed);
+        }
         // Read ahead only once the faulting page is in place: WILLNEED can
         // block while it submits the I/O, and the vCPU waiting on this
         // fault would wait for it too. A failed read or copy returns its
-        // error without asking for anything.
-        self.read_ahead_in_extent(file_pos, range.page_size);
+        // error without asking for anything. The pages around it count as
+        // part of the read, so that faults in order, now a block apart,
+        // follow on from each other.
+        self.read_ahead_in_extent(
+            range.page_source_offset(pages.start),
+            (pages.end - pages.start) * range.page_size,
+        );
         Ok(())
     }
 
@@ -722,10 +904,13 @@ impl UffdMemorySource for FileUffdMemorySource {
 impl Drop for FileUffdMemorySource {
     fn drop(&mut self) {
         log::info!(
-            "UFFD restore: snapshot file pages resolved: holes={} read={} lookups={}",
+            "UFFD restore: snapshot file pages resolved: holes={} read={} lookups={}, \
+             around them: holes={} read={}",
             self.hole_pages,
             self.read_pages,
-            self.lookups
+            self.lookups,
+            self.hole_neighbours,
+            self.read_neighbours
         );
     }
 }
@@ -1182,6 +1367,161 @@ mod tests {
                 ((0, Some(errno)), vec![0])
             );
         }
+    }
+
+    // A range of `pages` pages of `page_size` bytes, from the start of the
+    // source.
+    fn test_range(pages: u64, page_size: u64) -> UffdRange {
+        UffdRange {
+            host_addr: 0x4000_0000,
+            length: pages * page_size,
+            source_offset: 0,
+            page_size,
+        }
+    }
+
+    #[test]
+    fn fault_window_stops_at_served_pages_and_range_ends() {
+        let range = test_range(40, PAGE);
+        let around = 16 * PAGE;
+        let none = |_| false;
+        // The whole block, wherever in it the fault is.
+        for idx in [16, 23, 31] {
+            assert_eq!(range.fault_window(idx, around, none), 16..32);
+        }
+        assert_eq!(range.fault_window(0, around, none), 0..16);
+        // The last block is cut at the end of the range.
+        assert_eq!(range.fault_window(32, around, none), 32..40);
+        assert_eq!(range.fault_window(39, around, none), 32..40);
+        // Cut at the nearest served page on each side.
+        let served = |idx| [17, 19, 26, 28].contains(&idx);
+        assert_eq!(range.fault_window(22, around, served), 20..26);
+        assert_eq!(range.fault_window(18, around, served), 18..19);
+        assert_eq!(range.fault_window(27, around, served), 27..28);
+    }
+
+    #[test]
+    fn fault_window_is_the_page_alone_for_one_page_and_huge_pages() {
+        let none = |_| false;
+        let range = test_range(40, PAGE);
+        for around in [0, 1, PAGE] {
+            assert_eq!(range.fault_window(5, around, none), 5..6);
+        }
+        let huge = test_range(4, 2 << 20);
+        for idx in 0..4 {
+            assert_eq!(huge.fault_window(idx, FAULT_AROUND, none), idx..idx + 1);
+        }
+    }
+
+    #[test]
+    fn neighbours_are_of_the_kind_of_the_faulting_page() {
+        // Data in pages 0 to 5 and 10 to 15, holes in between and after.
+        let data = |idx| idx < 6 || (10..16).contains(&idx);
+        let Some(file) = file_with_data_pages(32, data) else {
+            return;
+        };
+        let range = test_range(32, PAGE);
+        for idx in 0..32 {
+            let expected = match idx {
+                0..6 => (0..6, false),
+                6..10 => (6..10, true),
+                10..16 => (10..16, false),
+                _ => (16..32, true),
+            };
+            // Looked up afresh, and after a fault elsewhere left another
+            // extent behind.
+            for before in [None, Some(0), Some(8), Some(12), Some(20)] {
+                let mut source = FileUffdMemorySource::new(file.try_clone().unwrap());
+                if let Some(before) = before {
+                    source.in_hole(before * PAGE, PAGE);
+                }
+                let window = range.fault_window(idx, 16 * PAGE, |_| false);
+                let kind = source.same_kind(&range, idx, &window);
+                assert_eq!(kind, expected, "page {idx} after {before:?}");
+                // A window of one page is that page.
+                let kind = source.same_kind(&range, idx, &(idx..idx + 1));
+                assert_eq!(kind, (idx..idx + 1, expected.1), "page {idx} alone");
+            }
+        }
+        // Where holes cannot be looked up, every page is read.
+        let mut source = FileUffdMemorySource::new(file);
+        source.stop_seeking("SEEK_DATA", 0, &io::Error::from_raw_os_error(libc::EIO));
+        assert_eq!(source.same_kind(&range, 7, &(0..16)), (0..16, false));
+    }
+
+    #[test]
+    fn read_ahead_grows_for_faults_a_block_apart() {
+        // Data in pages 0 to 199, then a hole.
+        let Some(file) = file_with_data_pages(300, |idx| idx < 200) else {
+            return;
+        };
+        let mut source = FileUffdMemorySource::new(file);
+        let mut windows = Vec::new();
+        for idx in (0..192).step_by(16) {
+            let (start, end) = read_ahead_for(&mut source, idx, 16 * PAGE);
+            let window = (start / PAGE, end / PAGE);
+            if windows.last() != Some(&window) {
+                windows.push(window);
+            }
+        }
+        // The first block alone, then windows of 16, 64 and 128 pages, cut at
+        // the end of the data.
+        assert_eq!(windows, [(0, 16), (16, 32), (32, 96), (64, 200)]);
+    }
+
+    #[test]
+    fn a_neighbour_that_fails_is_left_out() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(8 * PAGE).unwrap();
+        // Not a userfaultfd: every copy fails.
+        let not_uffd = tempfile::tempfile().unwrap();
+        let mut source = FileUffdMemorySource::new(file);
+        let range = test_range(16, PAGE);
+        let mut count = 0;
+        let mut installed = |pages: Range<u64>| count += pages.end - pages.start;
+        // The copy fails, for data and for a hole, or the read does, past the
+        // end of the file.
+        for (run, hole) in [(1..4, false), (1..4, true), (6..12, false)] {
+            source.resolve_neighbours(not_uffd.as_fd(), &range, &run, hole, &mut installed);
+        }
+        assert_eq!(count, 0);
+        assert_eq!((source.hole_neighbours, source.read_neighbours), (0, 0));
+    }
+
+    #[test]
+    fn socket_source_asks_for_the_faulting_page_alone() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        // Serves pages until the source hangs up, and returns what it asked
+        // for.
+        let peer = thread::spawn(move || {
+            let mut asked = Vec::new();
+            while Request::read_from(&mut peer).is_ok() {
+                let range = MemoryRange::read_from(&mut peer).unwrap();
+                asked.push((range.gpa, range.length));
+                Response::new(Status::Ok, range.length)
+                    .write_to(&mut peer)
+                    .unwrap();
+                peer.write_all(&[0x5a; PAGE as usize]).unwrap();
+            }
+            asked
+        });
+        let mut source = SocketUffdMemorySource::new(SocketStream::Unix(ours), false);
+        // Not a userfaultfd, so the copy of the page fails once it is here.
+        let not_uffd = tempfile::tempfile().unwrap();
+        source
+            .resolve_around(
+                not_uffd.as_fd(),
+                &test_range(32, PAGE),
+                3,
+                0..16,
+                &mut |pages| panic!("installed {pages:?}"),
+            )
+            .unwrap_err();
+        drop(source);
+        assert_eq!(peer.join().unwrap(), [(3 * PAGE, PAGE)]);
     }
 
     // Pages of `file` in the page cache, of the `pages` pages from 0.
