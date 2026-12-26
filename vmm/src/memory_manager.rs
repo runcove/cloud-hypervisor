@@ -100,11 +100,12 @@ enum UffdServing {
     /// Serve faults and, with `background_fetch_pages`, copy every page the
     /// guest has not accessed yet in the background, exiting once all are in.
     OnDemand { background_fetch_pages: bool },
-    /// Serve faults for the VM's whole lifetime and never copy a page the
-    /// guest has not accessed. A page the guest discarded after accessing it
-    /// (balloon, free page reporting, virtio-mem unplug) comes back as zeroes,
-    /// as after an eager copy. `source` is the restore source, kept for the
-    /// snapshot writer.
+    /// Serve faults for the VM's whole lifetime and copy only the pages the
+    /// guest accesses and those around them. A page the guest discarded after
+    /// it was brought in (balloon, free page reporting, virtio-mem unplug)
+    /// comes back as zeroes, as after an eager copy. One discarded before that
+    /// comes back with the snapshot's content, on its own fault or on one
+    /// near it. `source` is the restore source, kept for the snapshot writer.
     CopyOnAccess { source: File },
 }
 
@@ -1777,8 +1778,10 @@ impl MemoryManager {
     /// `zero_discarded`, a page faulted again after a discard is resolved
     /// with zeroes rather than from `source`. A fault on a page never served
     /// also brings in what `source` chooses of the unserved pages around it,
-    /// in a block of `fault_around` bytes. `serve_lock` is held while a fault
-    /// is resolved and the served bits of the pages it brought in updated.
+    /// in a block of `fault_around` bytes. A page discarded before it was ever
+    /// served is one of those, and gets the content of `source`. `serve_lock`
+    /// is held while a fault is resolved and the served bits of the pages it
+    /// brought in updated.
     #[expect(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     fn uffd_handler_loop(
         uffds: &[Uffd],
@@ -7480,6 +7483,85 @@ mod tests {
     }
 
     #[test]
+    fn neighbour_discarded_before_it_was_served_is_the_snapshots() {
+        check_neighbour_discarded_unserved(false);
+    }
+
+    #[test]
+    fn neighbour_discarded_before_it_was_served_is_the_snapshots_shared() {
+        check_neighbour_discarded_unserved(true);
+    }
+
+    fn check_neighbour_discarded_unserved(shared: bool) {
+        let page = page_size();
+        let gm = test_guest_memory(shared, 16 * page);
+        let Some(uffd) = register_uffd(&gm) else {
+            return;
+        };
+        let served: Arc<[AtomicBitmap]> = new_served_bitmap(uffd.ranges()).into();
+        let serve_lock = Arc::new(Mutex::new(()));
+        let handler = TestHandler::spawn_around(
+            uffd,
+            data_file(16),
+            Arc::clone(&served),
+            Arc::clone(&serve_lock),
+            16 * page,
+        );
+
+        // The handler does not see the discard of a page not in memory, so a
+        // fault beside it brings the page in with the snapshot's content.
+        release(&gm, 5 * page, page);
+        assert_eq!(fault_page(&gm, &serve_lock, 6), page_byte(6));
+        assert!(served[0].is_bit_set(5));
+        assert_snapshot_pages(&gm, [5]);
+
+        // From here on it is a served page: discarded, it is zeroes.
+        release(&gm, 5 * page, page);
+        assert_eq!(fault_page(&gm, &serve_lock, 5), 0);
+
+        handler.stop();
+    }
+
+    // An on-demand restore marks the holes of the snapshot served before the
+    // handler starts, as this test does itself: it checks what the handler
+    // makes of the marks, not that the restore sets them. There is no
+    // background fill here, which would bring in the data pages meanwhile.
+    #[test]
+    fn on_demand_hole_fault_brings_in_one_page() {
+        let page = page_size();
+        let gm = test_guest_memory(false, 32 * page);
+        let (Some(uffd), Some(file)) = (register_uffd(&gm), data_and_hole_file()) else {
+            return;
+        };
+        let served: Arc<[AtomicBitmap]> = new_served_bitmap(uffd.ranges()).into();
+        for hole in [6..10, 16..32] {
+            for idx in hole {
+                served[0].set_bit(idx);
+            }
+        }
+        let serve_lock = Arc::new(Mutex::new(()));
+        let handler = TestHandler::spawn_inner(
+            uffd,
+            Box::new(FileUffdMemorySource::new(file)),
+            Arc::clone(&served),
+            Arc::clone(&serve_lock),
+            false,
+            false,
+            16 * page,
+        );
+
+        assert_eq!(fault_page(&gm, &serve_lock, 8), 0);
+        assert_eq!(present_pages(&gm, 32), [8]);
+        assert_eq!(fault_page(&gm, &serve_lock, 20), 0);
+        assert_eq!(present_pages(&gm, 32), [8, 20]);
+        // A fault on data does bring in the data around it, up to the hole.
+        assert_eq!(fault_page(&gm, &serve_lock, 2), page_byte(2));
+        assert_eq!(present_pages(&gm, 32), [0, 1, 2, 3, 4, 5, 8, 20]);
+
+        handler.stop();
+    }
+
+    #[test]
     fn present_neighbour_is_not_overwritten() {
         check_present_neighbour(false);
     }
@@ -7672,7 +7754,11 @@ mod tests {
         handler.stop();
     }
 
-    // On demand, the background fill goes on past the pages faults brought in.
+    // On demand, with faults that may bring in neighbours while the background
+    // fill runs, the fill completes, and every page is then served and holds
+    // the snapshot's content. This does not prove that a fault brought in any
+    // neighbour, or that the fill came upon one: the two race, and the fill
+    // may have copied every page before the faults. The snapshot has no holes.
     #[test]
     fn on_demand_fill_completes_with_faults_bringing_in_neighbours() {
         let page = page_size();

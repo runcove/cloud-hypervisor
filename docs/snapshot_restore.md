@@ -157,9 +157,11 @@ the page cache can then hold hole pages too.
 In both modes a fault also brings in the pages around it that were not brought
 in before, within its 64 KiB block of the saved memory range, each as the VM's
 own copy. The faulting page is always resolved first. A fault on snapshot data
-brings in only data and a fault in a hole only hole pages, and a page the guest
-discarded is left alone. With `ondemand`, a fault in a hole brings in its own
-page only. Memory backed by huge pages is faulted in one huge page at a time.
+brings in only data and a fault in a hole only hole pages. A page the guest
+discarded after it was brought in is left alone. One discarded before that is
+like any other page not brought in yet, and a fault near it can bring it in.
+With `ondemand`, a fault in a hole brings in its own page only. Memory backed by
+huge pages is faulted in one huge page at a time.
 
 If the page source fails during the restore, the guest memory that was not
 restored yet is poisoned so that the guest cannot use it. This needs Linux
@@ -297,9 +299,12 @@ It has every constraint of `ondemand`, and:
 - A page outside virtio-mem that the guest discards before it was brought in
   (balloon inflation, free page reporting) is not zeroed: Cloud Hypervisor does
   not see a discard of a page that is not in memory. It reads back the
-  snapshot's content when first touched, as with `ondemand` before its
-  background copy reaches it, and a later snapshot of the VM saves that
-  content too.
+  snapshot's content (the VM's own saved memory) when first touched, as with
+  `ondemand` before its background copy reaches it, and a later snapshot of the
+  VM saves that content too. A fault on a page in the same 64 KiB block can
+  bring it back into memory with that content, although the guest has not
+  touched it since. From then on it counts as brought in: discarded again, it
+  reads back as zeroes.
 - Snapshotting the VM is supported and does not copy the pages never brought
   in into it: those are copied from the snapshot it was restored from. The
   new snapshot is complete and can be restored in any mode. Hole pages that

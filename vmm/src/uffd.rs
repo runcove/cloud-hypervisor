@@ -318,8 +318,11 @@ impl UffdRange {
     /// bring in a whole block. It is `page_idx` alone where `around` is not
     /// more than one page, as with huge pages.
     ///
-    /// A served page is present, or the guest discarded it and it must come
-    /// back as zeroes: neither is to be resolved again here.
+    /// A served page is present, or the guest discarded it after it was
+    /// served, or it is a hole marked served up front: none is to be resolved
+    /// here. A page discarded before it was ever served cannot be told from
+    /// one never touched, so it is in the window, and comes back with the
+    /// source's content.
     pub(crate) fn fault_window(
         &self,
         page_idx: u64,
@@ -720,8 +723,11 @@ impl FileUffdMemorySource {
     /// reaches half way through the last window, asks for the next window:
     /// `READ_AHEAD_MIN` bytes first, then four, then two times as many each
     /// time, up to `READ_AHEAD`, so that reads in order find their pages
-    /// already read. The first page of a data extent follows on from a
-    /// window that ended at the end of the extent before it.
+    /// already read. After a read of more than a quarter of `READ_AHEAD_MIN`,
+    /// but not more than all of it, the first window is four times that read:
+    /// it starts with the read that asks for it, and must reach past it. The
+    /// first page of a data extent follows on from a window that ended at the
+    /// end of the extent before it.
     ///
     /// With huge pages the window can be shorter than the read, so reads in
     /// order do not grow it; each read still caches its whole page.
@@ -766,9 +772,13 @@ impl FileUffdMemorySource {
             (pos, grown)
         } else {
             // The window is the read itself, sized so that a read following
-            // on from it asks for `READ_AHEAD_MIN`.
+            // on from it asks for `READ_AHEAD_MIN`, or four times a block.
             self.read_ahead = (pos, pos.saturating_add(len));
-            self.read_ahead_size = READ_AHEAD_MIN / 4;
+            self.read_ahead_size = if len <= READ_AHEAD_MIN {
+                len.max(READ_AHEAD_MIN / 4)
+            } else {
+                READ_AHEAD_MIN / 4
+            };
             self.read_ahead_at_extent_end = self.read_ahead.1 >= extent.end;
             return;
         };
@@ -834,10 +844,11 @@ impl UffdMemorySource for FileUffdMemorySource {
     }
 
     /// The faulting page is installed on its own first, so that the vCPU
-    /// waiting for it does not wait for the others, and no page around it can
-    /// fail the fault. A fault on data brings in only data and a fault in a
-    /// hole only holes: the guest touching one says little about the other,
-    /// and data beside a hole must not cost memory for the hole.
+    /// waiting for it does not wait for the others, nor for the lookup of
+    /// which they are, and no page around it can fail the fault. A fault on
+    /// data brings in only data and a fault in a hole only holes: the guest
+    /// touching one says little about the other, and data beside a hole must
+    /// not cost memory for the hole.
     fn resolve_around(
         &mut self,
         uffd_fd: BorrowedFd<'_>,
@@ -849,39 +860,39 @@ impl UffdMemorySource for FileUffdMemorySource {
         let page_size = range.page_size as usize;
         let page_addr = range.page_addr(page_idx);
         let file_pos = range.page_source_offset(page_idx);
-        let (pages, hole) = self.same_kind(range, page_idx, &window);
-        let neighbours = [pages.start..page_idx, page_idx + 1..pages.end];
 
-        if hole {
+        if self.in_hole(file_pos, range.page_size) {
             // A copied page of zeroes, private to this VM like every page it
             // touches, rather than the zero page every process shares.
             copy_zeroes(uffd_fd, range, page_idx, &mut self.zeroes)?;
             self.hole_pages += 1;
-            for run in &neighbours {
-                self.resolve_neighbours(uffd_fd, range, run, hole, installed);
+        } else {
+            if self.buf.len() < page_size {
+                self.buf.resize(page_size, 0);
             }
-            return Ok(());
-        }
+            self.file
+                .read_exact_at(&mut self.buf[..page_size], file_pos)?;
+            self.read_pages += 1;
 
-        if self.buf.len() < page_size {
-            self.buf.resize(page_size, 0);
-        }
-        self.file
-            .read_exact_at(&mut self.buf[..page_size], file_pos)?;
-        self.read_pages += 1;
-
-        match copy(uffd_fd, page_addr, self.buf.as_ptr(), range.page_size) {
-            Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-                // Installed concurrently. Wake any blocked threads.
-                if let Err(e) = wake(uffd_fd, page_addr, range.page_size) {
-                    log::warn!("UFFDIO_WAKE failed at {page_addr:#x}: {e}");
+            match copy(uffd_fd, page_addr, self.buf.as_ptr(), range.page_size) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                    // Installed concurrently. Wake any blocked threads.
+                    if let Err(e) = wake(uffd_fd, page_addr, range.page_size) {
+                        log::warn!("UFFDIO_WAKE failed at {page_addr:#x}: {e}");
+                    }
                 }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         }
-        for run in &neighbours {
-            self.resolve_neighbours(uffd_fd, range, run, hole, installed);
+
+        // The vCPU runs again: the lookups from here on do not hold it up.
+        let (pages, hole) = self.same_kind(range, page_idx, &window);
+        for run in [pages.start..page_idx, page_idx + 1..pages.end] {
+            self.resolve_neighbours(uffd_fd, range, &run, hole, installed);
+        }
+        if hole {
+            return Ok(());
         }
         // Read ahead only once the faulting page is in place: WILLNEED can
         // block while it submits the I/O, and the vCPU waiting on this
@@ -1464,9 +1475,10 @@ mod tests {
                 windows.push(window);
             }
         }
-        // The first block alone, then windows of 16, 64 and 128 pages, cut at
-        // the end of the data.
-        assert_eq!(windows, [(0, 16), (16, 32), (32, 96), (64, 200)]);
+        // The first block alone. The second asks for 64 pages, so for 48 past
+        // its own 16, and the fourth, half way through them, for 128 more, cut
+        // at the end of the data.
+        assert_eq!(windows, [(0, 16), (16, 80), (48, 200)]);
     }
 
     #[test]
