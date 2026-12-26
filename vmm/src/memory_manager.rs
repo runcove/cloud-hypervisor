@@ -1809,6 +1809,7 @@ impl MemoryManager {
                         &thread_prefault_failed,
                         background_fetch_pages,
                         private_zeroes,
+                        uffd::FAULT_AROUND,
                     );
 
                     if result.is_err() && thread_stop_event.read().is_ok() {
@@ -1979,8 +1980,10 @@ impl MemoryManager {
     ///
     /// With `private_zeroes`, a page faulted again after a discard is
     /// resolved with a zeroed private copy rather than the zero page every
-    /// process shares. `serve_lock` is held while a fault is resolved and
-    /// its served bit updated.
+    /// process shares. A fault on a page never served also brings in what
+    /// `source` chooses of the unserved pages around it, in a block of
+    /// `fault_around` bytes. `serve_lock` is held while a fault is resolved
+    /// and the served bits of the pages it brought in updated.
     #[expect(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     fn uffd_handler_loop(
         uffd_registry: &UffdRegistry,
@@ -1993,6 +1996,7 @@ impl MemoryManager {
         prefault_failed: &AtomicBool,
         background_fetch_pages: bool,
         private_zeroes: bool,
+        fault_around: u64,
     ) -> Result<(), io::Error> {
         let mut uffds = uffd_registry.drain_added_uffds();
         assert!(!uffds.is_empty());
@@ -2177,9 +2181,9 @@ impl MemoryManager {
                     continue;
                 }
 
-                // Held until the page is installed and its served bit says
-                // so, so that the snapshot writer never sees a page whose bit
-                // and content disagree.
+                // Held until the page, and those brought in with it, are
+                // installed and their served bits say so, so that the snapshot
+                // writer never sees a page whose bit and content disagree.
                 let _serve_guard = serve_lock.lock().unwrap();
 
                 // A missing fault on a served page is either a discard, or a
@@ -2272,7 +2276,24 @@ impl MemoryManager {
                     continue;
                 }
 
-                let result = source.resolve(fault_uffd.fd(), range, page_idx);
+                // A page brought in with this one counts as served from here on,
+                // touched or not: discarded, it comes back as zeroes too, and
+                // it is saved from guest memory. One that is being loaded is
+                // left to whoever loads it.
+                let served = &served_bitmap[range_idx];
+                let window = {
+                    let loading = pages_loading.lock().unwrap();
+                    range.fault_window(page_idx, fault_around, |idx| {
+                        served.is_bit_set(idx as usize) || loading.contains(&(range_idx, idx))
+                    })
+                };
+                let result =
+                    source.resolve_around(fault_uffd.fd(), range, page_idx, window, &mut |pages| {
+                        pages_served += pages.end - pages.start;
+                        for idx in pages {
+                            served.set_bit(idx as usize);
+                        }
+                    });
 
                 {
                     let mut loading = pages_loading.lock().unwrap();
@@ -7306,7 +7327,35 @@ mod tests {
             serve_lock: Arc<Mutex<()>>,
             private_zeroes: bool,
         ) -> Self {
-            Self::spawn_inner(uffd, source, served, serve_lock, false, private_zeroes)
+            Self::spawn_inner(
+                uffd,
+                source,
+                served,
+                serve_lock,
+                false,
+                private_zeroes,
+                get_page_size(),
+            )
+        }
+
+        // A copy-on-access handler that also serves the pages around a fault,
+        // in blocks of `fault_around` bytes. The others serve one page.
+        fn spawn_around(
+            uffd: Uffd,
+            file: File,
+            served: Arc<[AtomicBitmap]>,
+            serve_lock: Arc<Mutex<()>>,
+            fault_around: u64,
+        ) -> Self {
+            Self::spawn_inner(
+                uffd,
+                Box::new(FileUffdMemorySource::new(file)),
+                served,
+                serve_lock,
+                false,
+                true,
+                fault_around,
+            )
         }
 
         // An on-demand handler that also fills guest RAM in the background.
@@ -7315,7 +7364,15 @@ mod tests {
             source: Box<dyn UffdMemorySource>,
             served: Arc<[AtomicBitmap]>,
         ) -> Self {
-            Self::spawn_inner(uffd, source, served, Arc::new(Mutex::new(())), true, false)
+            Self::spawn_inner(
+                uffd,
+                source,
+                served,
+                Arc::new(Mutex::new(())),
+                true,
+                false,
+                get_page_size(),
+            )
         }
 
         fn spawn_inner(
@@ -7325,6 +7382,7 @@ mod tests {
             serve_lock: Arc<Mutex<()>>,
             background_fetch_pages: bool,
             private_zeroes: bool,
+            fault_around: u64,
         ) -> Self {
             let stop = EventFd::new(libc::EFD_NONBLOCK).unwrap();
             let exit = EventFd::new(libc::EFD_NONBLOCK).unwrap();
@@ -7351,6 +7409,7 @@ mod tests {
                     &thread_failed,
                     background_fetch_pages,
                     private_zeroes,
+                    fault_around,
                 )
             });
             ready_rx.recv().unwrap();
@@ -7710,6 +7769,474 @@ mod tests {
         }
 
         handler.stop();
+    }
+
+    // Reads the first byte of page `idx` as the guest, and waits until the
+    // handler has brought in the pages around it: it holds `serve_lock` from
+    // before the page is there until it has.
+    fn fault_page(gm: &GuestMemory, serve_lock: &Mutex<()>, idx: u64) -> u8 {
+        let byte = gm
+            .read_obj::<u8>(GuestAddress(idx * get_page_size()))
+            .unwrap();
+        drop(serve_lock.lock().unwrap());
+        byte
+    }
+
+    // Which of the first `pages` pages of `gm` are in memory.
+    fn present_pages(gm: &GuestMemory, pages: u64) -> Vec<u64> {
+        (0..pages)
+            .filter(|idx| gpa_present(gm, idx * get_page_size()))
+            .collect()
+    }
+
+    // Which of the first `pages` pages of a range are served.
+    fn served_pages(served: &AtomicBitmap, pages: u64) -> Vec<u64> {
+        (0..pages)
+            .filter(|&idx| served.is_bit_set(idx as usize))
+            .collect()
+    }
+
+    // The byte that fills page `idx` of the snapshot in the tests below.
+    fn page_byte(idx: u64) -> u8 {
+        0x40 + idx as u8
+    }
+
+    // A snapshot file of `pages` pages, all data.
+    fn data_file(pages: u64) -> File {
+        let chunks: Vec<_> = (0..pages)
+            .map(|idx| (page_byte(idx), get_page_size()))
+            .collect();
+        snapshot_file(&chunks).reopen().unwrap()
+    }
+
+    // A snapshot file of 32 pages with data in pages 0 to 5 and 10 to 15 and
+    // holes elsewhere. None where SEEK_DATA does not report that.
+    fn data_and_hole_file() -> Option<File> {
+        use std::os::unix::fs::FileExt;
+
+        let page = get_page_size();
+        let len = 32 * page;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(len).unwrap();
+        for idx in (0..6).chain(10..16) {
+            file.write_all_at(&vec![page_byte(idx); page as usize], idx * page)
+                .unwrap();
+        }
+        for (cursor, expected) in [
+            (0, Some((0, 6 * page))),
+            (6 * page, Some((10 * page, 6 * page))),
+            (16 * page, None),
+        ] {
+            let seen = next_data_extent(file.as_fd(), cursor, len);
+            if !matches!(seen, Ok(extent) if extent == expected) {
+                eprintln!("skipping: SEEK_DATA from {cursor:#x} reports {seen:x?}");
+                return None;
+            }
+        }
+        Some(file)
+    }
+
+    // The first byte of each of `idxs`, all of them in memory, is the
+    // snapshot's.
+    fn assert_snapshot_pages(gm: &GuestMemory, idxs: impl IntoIterator<Item = u64>) {
+        for idx in idxs {
+            assert!(
+                gpa_present(gm, idx * get_page_size()),
+                "page {idx} not present"
+            );
+            for gpa in [idx * get_page_size(), (idx + 1) * get_page_size() - 1] {
+                let byte = gm.read_obj::<u8>(GuestAddress(gpa)).unwrap();
+                assert_eq!(byte, page_byte(idx), "page {idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn fault_brings_in_the_pages_around_it_up_to_the_range_ends() {
+        let page = get_page_size();
+        // Two ranges next to each other, the first of 20 pages and the second
+        // of 12: neither ends at the end of a block.
+        let gm = GuestMemory::from_ranges(&[
+            (GuestAddress(0), (20 * page) as usize),
+            (GuestAddress(20 * page), (12 * page) as usize),
+        ])
+        .unwrap();
+        let Some(uffd) = register_uffd(&gm) else {
+            return;
+        };
+        let served: Arc<[AtomicBitmap]> = new_served_bitmap(uffd.ranges()).into();
+        let serve_lock = Arc::new(Mutex::new(()));
+        let handler = TestHandler::spawn_around(
+            uffd,
+            data_file(32),
+            Arc::clone(&served),
+            Arc::clone(&serve_lock),
+            16 * page,
+        );
+
+        assert_eq!(fault_page(&gm, &serve_lock, 5), page_byte(5));
+        assert_eq!(present_pages(&gm, 32), Vec::from_iter(0..16));
+        assert_eq!(served_pages(&served[0], 20), Vec::from_iter(0..16));
+        // The end of the first range, then the second range from its start.
+        assert_eq!(fault_page(&gm, &serve_lock, 18), page_byte(18));
+        assert_eq!(present_pages(&gm, 32), Vec::from_iter(0..20));
+        assert!(served_pages(&served[1], 12).is_empty());
+        assert_eq!(fault_page(&gm, &serve_lock, 31), page_byte(31));
+        assert_eq!(served_pages(&served[0], 20), Vec::from_iter(0..20));
+        assert_eq!(served_pages(&served[1], 12), Vec::from_iter(0..12));
+        assert_snapshot_pages(&gm, 0..32);
+
+        handler.stop();
+    }
+
+    #[test]
+    fn fault_through_another_userfaultfd_brings_in_the_pages_around_it() {
+        let page = get_page_size();
+        let len = 32 * page;
+        let gm = test_guest_memory(true, len);
+        // The same memory mapped a second time, as in a vhost-user backend,
+        // with a userfaultfd of its own.
+        let file_offset = gm.iter().next().unwrap().file_offset().unwrap();
+        let region = MmapRegion::build(
+            Some(FileOffset::new(file_offset.file().try_clone().unwrap(), 0)),
+            len as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+        )
+        .unwrap();
+        let backend = GuestMemory::from_regions(vec![GuestRegion::from(
+            vm_memory::GuestRegionMmap::new(region, GuestAddress(0)).unwrap(),
+        )])
+        .unwrap();
+        let (Some(uffd), Some(backend_uffd)) = (register_uffd(&gm), register_uffd(&backend)) else {
+            return;
+        };
+        let served: Arc<[AtomicBitmap]> = new_served_bitmap(uffd.ranges()).into();
+        let serve_lock = Arc::new(Mutex::new(()));
+        let handler = TestHandler::spawn_around(
+            uffd,
+            data_file(32),
+            Arc::clone(&served),
+            Arc::clone(&serve_lock),
+            16 * page,
+        );
+        let registry = &handler.registry;
+        registry
+            .added_uffds
+            .lock()
+            .unwrap()
+            .push(("backend".to_string(), backend_uffd));
+        registry.added_uffd_evt.write(1).unwrap();
+
+        assert_eq!(fault_page(&backend, &serve_lock, 5), page_byte(5));
+        assert_eq!(served_pages(&served[0], 32), Vec::from_iter(0..16));
+        // The other mapping sees each of them, and the rest is still served.
+        for idx in 0..32 {
+            assert_eq!(fault_page(&gm, &serve_lock, idx), page_byte(idx));
+        }
+        assert_eq!(served_pages(&served[0], 32), Vec::from_iter(0..32));
+        // Discarded through one mapping, a neighbour is zeroes through both.
+        release(&gm, 3 * page, page);
+        assert_eq!(fault_page(&backend, &serve_lock, 3), 0);
+        assert_eq!(fault_page(&gm, &serve_lock, 3), 0);
+
+        handler.stop();
+    }
+
+    #[test]
+    fn fault_window_of_one_page_brings_in_that_page() {
+        let page = get_page_size();
+        let gm = test_guest_memory(false, 16 * page);
+        let Some(uffd) = register_uffd(&gm) else {
+            return;
+        };
+        let served: Arc<[AtomicBitmap]> = new_served_bitmap(uffd.ranges()).into();
+        let serve_lock = Arc::new(Mutex::new(()));
+        let handler = TestHandler::spawn_around(
+            uffd,
+            data_file(16),
+            Arc::clone(&served),
+            Arc::clone(&serve_lock),
+            page,
+        );
+
+        for idx in [5, 6, 2] {
+            assert_eq!(fault_page(&gm, &serve_lock, idx), page_byte(idx));
+        }
+        assert_eq!(present_pages(&gm, 16), [2, 5, 6]);
+        assert_eq!(served_pages(&served[0], 16), [2, 5, 6]);
+
+        handler.stop();
+    }
+
+    #[test]
+    fn discarded_neighbour_comes_back_as_zeroes() {
+        check_discarded_neighbour(false);
+    }
+
+    #[test]
+    fn discarded_neighbour_comes_back_as_zeroes_shared() {
+        check_discarded_neighbour(true);
+    }
+
+    fn check_discarded_neighbour(shared: bool) {
+        let page = get_page_size();
+        let gm = test_guest_memory(shared, 16 * page);
+        let Some(uffd) = register_uffd(&gm) else {
+            return;
+        };
+        let served: Arc<[AtomicBitmap]> = new_served_bitmap(uffd.ranges()).into();
+        // Page 3 was served and the guest discarded it.
+        served[0].set_bit(3);
+        let serve_lock = Arc::new(Mutex::new(()));
+        let handler = TestHandler::spawn_around(
+            uffd,
+            data_file(16),
+            Arc::clone(&served),
+            Arc::clone(&serve_lock),
+            16 * page,
+        );
+
+        // A fault beside it does not bring the snapshot's copy back.
+        assert_eq!(fault_page(&gm, &serve_lock, 1), page_byte(1));
+        assert_eq!(present_pages(&gm, 16), [0, 1, 2]);
+        assert_eq!(fault_page(&gm, &serve_lock, 8), page_byte(8));
+        assert!(!gpa_present(&gm, 3 * page));
+        assert_eq!(fault_page(&gm, &serve_lock, 3), 0);
+        assert_eq!(present_pages(&gm, 16), Vec::from_iter(0..16));
+
+        // Neighbours discarded after they were brought in, one written to and
+        // one never touched, are zeroes too, each on its own fault.
+        gm.write_obj::<u8>(0x5a, GuestAddress(9 * page)).unwrap();
+        release(&gm, 9 * page, 2 * page);
+        assert_eq!(fault_page(&gm, &serve_lock, 10), 0);
+        assert!(!gpa_present(&gm, 9 * page));
+        assert_eq!(fault_page(&gm, &serve_lock, 9), 0);
+        assert_snapshot_pages(&gm, (0..3).chain(4..9).chain(11..16));
+
+        handler.stop();
+    }
+
+    #[test]
+    fn present_neighbour_is_not_overwritten() {
+        check_present_neighbour(false);
+    }
+
+    #[test]
+    fn present_neighbour_is_not_overwritten_shared() {
+        check_present_neighbour(true);
+    }
+
+    // A present page inside the window cuts the kernel's copy short.
+    fn check_present_neighbour(shared: bool) {
+        let page = get_page_size();
+        let gm = test_guest_memory(shared, 32 * page);
+        let Some(uffd) = register_uffd(&gm) else {
+            return;
+        };
+        let served: Arc<[AtomicBitmap]> = new_served_bitmap(uffd.ranges()).into();
+        // Pages 6 and 20 are present without the handler having served them.
+        let other = vec![0x99u8; page as usize];
+        for idx in [6, 20] {
+            let addr = uffd.ranges()[0].page_addr(idx);
+            uffd::copy(uffd.fd(), addr, other.as_ptr(), page).unwrap();
+        }
+        let serve_lock = Arc::new(Mutex::new(()));
+        let handler = TestHandler::spawn_around(
+            uffd,
+            data_file(32),
+            Arc::clone(&served),
+            Arc::clone(&serve_lock),
+            16 * page,
+        );
+
+        // After the faulting page: the copy stops at page 6.
+        assert_eq!(fault_page(&gm, &serve_lock, 3), page_byte(3));
+        assert_eq!(served_pages(&served[0], 32), Vec::from_iter(0..6));
+        assert_eq!(present_pages(&gm, 32), [0, 1, 2, 3, 4, 5, 6, 20]);
+        // Before it: pages 16 to 19 are in, and marked served, though the
+        // rest up to the faulting page is not.
+        assert_eq!(fault_page(&gm, &serve_lock, 24), page_byte(24));
+        let around: Vec<u64> = (0..6).chain(16..20).chain(24..32).collect();
+        assert_eq!(served_pages(&served[0], 32), around);
+        assert!(!gpa_present(&gm, 21 * page));
+        // Right at the start of the run: nothing before the faulting page.
+        assert_eq!(fault_page(&gm, &serve_lock, 22), page_byte(22));
+        assert!(!gpa_present(&gm, 21 * page));
+        assert!(served[0].is_bit_set(23));
+
+        for idx in [6, 20] {
+            assert_eq!(fault_page(&gm, &serve_lock, idx), 0x99);
+            assert!(!served[0].is_bit_set(idx as usize));
+        }
+        // The pages left out are served by faults of their own.
+        for idx in [7, 21] {
+            assert_eq!(fault_page(&gm, &serve_lock, idx), page_byte(idx));
+        }
+        assert_snapshot_pages(&gm, (0..6).chain(7..20).chain(21..32));
+
+        handler.stop();
+    }
+
+    #[test]
+    fn fault_window_stops_between_data_and_holes() {
+        check_fault_window_kinds(false);
+    }
+
+    #[test]
+    fn fault_window_stops_between_data_and_holes_shared() {
+        check_fault_window_kinds(true);
+    }
+
+    fn check_fault_window_kinds(shared: bool) {
+        let page = get_page_size();
+        let gm = test_guest_memory(shared, 32 * page);
+        let (Some(uffd), Some(file)) = (register_uffd(&gm), data_and_hole_file()) else {
+            return;
+        };
+        let served: Arc<[AtomicBitmap]> = new_served_bitmap(uffd.ranges()).into();
+        let serve_lock = Arc::new(Mutex::new(()));
+        let handler = TestHandler::spawn_around(
+            uffd,
+            file,
+            Arc::clone(&served),
+            Arc::clone(&serve_lock),
+            16 * page,
+        );
+
+        // A hole between data, data after a hole, data before one, and the
+        // hole at the end of the file.
+        let mut expected: Vec<u64> = Vec::new();
+        for (idx, brought_in) in [(8, 6..10), (12, 10..16), (2, 0..6), (31, 16..32)] {
+            let byte = if brought_in.start == 6 || brought_in.start == 16 {
+                0
+            } else {
+                page_byte(idx)
+            };
+            assert_eq!(fault_page(&gm, &serve_lock, idx), byte);
+            expected.extend(brought_in);
+            expected.sort_unstable();
+            assert_eq!(present_pages(&gm, 32), expected, "fault on {idx}");
+            assert_eq!(served_pages(&served[0], 32), expected, "fault on {idx}");
+        }
+        assert_snapshot_pages(&gm, (0..6).chain(10..16));
+        // Each hole page brought in is this VM's own, not the zero page every
+        // process shares.
+        for gpa in (6..10).chain(16..32).map(|idx| idx * page) {
+            let entry = pagemap_entry(gm.get_host_address(GuestAddress(gpa)).unwrap() as u64);
+            assert_ne!(entry & PAGEMAP_EXCLUSIVE, 0, "page at {gpa:#x} shared");
+            assert_eq!(gm.read_obj::<u64>(GuestAddress(gpa)).unwrap(), 0);
+        }
+
+        handler.stop();
+    }
+
+    #[test]
+    fn copy_on_access_save_after_neighbours_were_brought_in() {
+        check_save_with_neighbours(false);
+    }
+
+    #[test]
+    fn copy_on_access_save_after_neighbours_were_brought_in_shared() {
+        check_save_with_neighbours(true);
+    }
+
+    fn check_save_with_neighbours(shared: bool) {
+        use std::os::unix::fs::FileExt;
+
+        let page = get_page_size();
+        let len = 32 * page;
+        let gm = test_guest_memory(shared, len);
+        let (Some(uffd), Some(file)) = (register_uffd(&gm), data_and_hole_file()) else {
+            return;
+        };
+        let ranges: Box<[UffdRange]> = uffd.ranges().into();
+        let served: Arc<[AtomicBitmap]> = new_served_bitmap(&ranges).into();
+        let serve_lock = Arc::new(Mutex::new(()));
+        let handler = TestHandler::spawn_around(
+            uffd,
+            file.try_clone().unwrap(),
+            Arc::clone(&served),
+            Arc::clone(&serve_lock),
+            16 * page,
+        );
+
+        // Data pages 0 to 5 and hole pages 6 to 9 come in. Of the neighbours,
+        // one is written to, one of each kind is discarded, and the others are
+        // never touched.
+        fault_page(&gm, &serve_lock, 2);
+        fault_page(&gm, &serve_lock, 7);
+        gm.write_obj::<u8>(0x77, GuestAddress(4 * page)).unwrap();
+        gm.write_obj::<u8>(0x78, GuestAddress(8 * page)).unwrap();
+        release(&gm, 5 * page, page);
+        release(&gm, 9 * page, page);
+
+        let mut expected = vec![0u8; len as usize];
+        for idx in (0..5).chain(10..16) {
+            expected[(idx * page) as usize..((idx + 1) * page) as usize].fill(page_byte(idx));
+        }
+        expected[(4 * page) as usize] = 0x77;
+        expected[(8 * page) as usize] = 0x78;
+
+        let pages = CopyOnAccessPages {
+            source: file,
+            ranges,
+            served: Arc::clone(&served),
+            serve_lock: Arc::clone(&serve_lock),
+        };
+        let range = MemoryRange {
+            gpa: 0,
+            length: len,
+        };
+        for sparse_layout in [true, false] {
+            let mut saved = tempfile::tempfile().unwrap();
+            if sparse_layout {
+                saved.set_len(len).unwrap();
+            }
+            save_copy_on_access_range(&gm, &pages, &range, &mut saved, 0, sparse_layout).unwrap();
+            let mut content = vec![0u8; len as usize];
+            saved.read_exact_at(&mut content, 0).unwrap();
+            assert!(content == expected, "sparse_layout {sparse_layout}");
+            // Saving brings in no page never served, and a hole none of whose
+            // pages came in is still a hole.
+            drop(serve_lock.lock().unwrap());
+            assert!(present_pages(&gm, 32).iter().all(|&idx| idx < 10));
+            if sparse_layout {
+                let data = next_data_extent(saved.as_fd(), 16 * page, len).unwrap();
+                assert_eq!(data, None);
+            }
+        }
+
+        handler.stop();
+    }
+
+    // On demand, the background fill goes on past the pages faults brought in.
+    #[test]
+    fn on_demand_fill_completes_with_faults_bringing_in_neighbours() {
+        let page = get_page_size();
+        let gm = test_guest_memory(false, 64 * page);
+        let Some(uffd) = register_uffd(&gm) else {
+            return;
+        };
+        let served: Arc<[AtomicBitmap]> = new_served_bitmap(uffd.ranges()).into();
+        let serve_lock = Arc::new(Mutex::new(()));
+        let handler = TestHandler::spawn_inner(
+            uffd,
+            Box::new(FileUffdMemorySource::new(data_file(64))),
+            Arc::clone(&served),
+            Arc::clone(&serve_lock),
+            true,
+            false,
+            16 * page,
+        );
+
+        for idx in [60, 35, 20] {
+            assert_eq!(fault_page(&gm, &serve_lock, idx), page_byte(idx));
+        }
+        wait_for(|| handler.registry.is_done());
+        handler.handle.join().unwrap().unwrap();
+        assert_eq!(served_pages(&served[0], 64), Vec::from_iter(0..64));
+        assert_snapshot_pages(&gm, 0..64);
     }
 
     // A source that waits for the test's go before resolving each page.
