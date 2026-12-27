@@ -154,6 +154,15 @@ report holes (`lseek` with `SEEK_DATA` or `SEEK_HOLE` fails), every page from
 then on is read from the file and the kernel's readahead is turned back on, so
 the page cache can then hold hole pages too.
 
+In both modes a fault also brings in the pages around it that were not brought
+in before, within its 64 KiB block of the saved memory range, each as the VM's
+own copy. The faulting page is always resolved first. A fault on snapshot data
+brings in only data and a fault in a hole only hole pages. A page the guest
+discarded after it was brought in is left alone. One discarded before that is
+like any other page not brought in yet, and a fault near it can bring it in.
+With `ondemand`, a fault in a hole brings in its own page only. Memory backed by
+huge pages is faulted in one huge page at a time.
+
 If the page source fails during the restore, the guest memory that was not
 restored yet is poisoned so that the guest cannot use it. This needs Linux
 6.6 or later. On older kernels Cloud Hypervisor exits with an error instead.
@@ -255,10 +264,11 @@ Current constraints for `memory_restore_mode=copyonwrite`:
 With `memory_restore_mode=copyonaccess`, restore uses `userfaultfd` exactly as
 `ondemand` does, but never copies the rest of the snapshot in the background:
 a page is copied into the VM's own memory only when the guest (or a device, or
-KVM on its behalf) first accesses it, for the VM's whole lifetime. VMs restored
-from the same snapshot therefore share no guest memory page, unlike
-`copyonwrite`, while each VM uses host memory only for the pages it touched.
-This works with `shared=on` memory as well as private memory.
+KVM on its behalf) first accesses it or a page in the same 64 KiB block, for the
+VM's whole lifetime. VMs restored from the same snapshot therefore share no
+guest memory page, unlike `copyonwrite`, while each VM uses host memory only for
+the pages it touched and those around them. This works with `shared=on` memory
+as well as private memory.
 
 It has every constraint of `ondemand`, and:
 
@@ -283,20 +293,24 @@ It has every constraint of `ondemand`, and:
   content instead of zeroes. With nothing plugged, the virtio-mem region has no
   saved ranges and copy-on-access applies; memory can be plugged and unplugged
   normally after the restore.
-- A page the guest discards after touching it (balloon inflation, free page
-  reporting, virtio-mem unplug) reads back as zeroes when touched again, as
-  after an eager-copy restore.
-- A page outside virtio-mem that the guest discards before ever touching it
+- A page the guest discards after touching it, or after it was brought in with
+  a page around it (balloon inflation, free page reporting, virtio-mem unplug),
+  reads back as zeroes when touched again, as after an eager-copy restore.
+- A page outside virtio-mem that the guest discards before it was brought in
   (balloon inflation, free page reporting) is not zeroed: Cloud Hypervisor does
   not see a discard of a page that is not in memory. It reads back the
-  snapshot's content when first touched, as with `ondemand` before its
-  background copy reaches it, and a later snapshot of the VM saves that
-  content too.
-- Snapshotting the VM is supported and does not copy the pages the guest never
-  touched into it: those are copied from the snapshot it was restored from. The
-  new snapshot is complete and can be restored in any mode. Pages that were
-  touched and then discarded are faulted back in as zeroes while the snapshot is
-  written, unless guest memory is `shared=on` without hugepages.
+  snapshot's content (the VM's own saved memory) when first touched, as with
+  `ondemand` before its background copy reaches it, and a later snapshot of the
+  VM saves that content too. A fault on a page in the same 64 KiB block can
+  bring it back into memory with that content, although the guest has not
+  touched it since. From then on it counts as brought in: discarded again, it
+  reads back as zeroes.
+- Snapshotting the VM is supported and does not copy the pages never brought
+  in into it: those are copied from the snapshot it was restored from. The
+  new snapshot is complete and can be restored in any mode. Hole pages that
+  were brought in are saved as data. Pages that were brought in and then
+  discarded are faulted back in as zeroes while the snapshot is written, unless
+  guest memory is `shared=on` without hugepages.
 - Live and local migration are rejected: they do not read the restore source.
 - A device that is hot-plugged after the restore and pins guest memory (VFIO,
   vfio-user, vDPA) accesses every page, so the VM ends up using as much memory
