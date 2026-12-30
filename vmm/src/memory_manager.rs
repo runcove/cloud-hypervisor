@@ -1298,6 +1298,9 @@ impl MemoryManager {
             .read(true)
             .open(file_path)
             .map_err(Error::SnapshotOpen)?;
+        // SEEK_DATA finds nothing past the end of the file, just as in a hole,
+        // so what a short file lacks would be left as zeroes.
+        check_snapshot_file_covers_ranges(&memory_file, saved_regions)?;
 
         let mut file_cursor: u64 = 0;
 
@@ -5945,6 +5948,42 @@ mod tests {
         assert_eq!(gm.read_obj::<u8>(GuestAddress(4 * MIB - 1)).unwrap(), 0xab);
         assert_eq!(gm.read_obj::<u8>(GuestAddress(18 * MIB)).unwrap(), 0xcd);
         assert_eq!(gm.read_obj::<u8>(GuestAddress(20 * MIB - 1)).unwrap(), 0xcd);
+    }
+
+    #[test]
+    fn restore_copy_refuses_a_file_shorter_than_the_saved_ranges() {
+        const MIB: u64 = 1 << 20;
+        let (gm, _zones) = restore_zone_with_virtio_mem();
+        let mut table = MemoryRangeTable::default();
+        for (gpa, length) in [(0, 4 * MIB), (18 * MIB, 2 * MIB)] {
+            table.push(MemoryRange { gpa, length });
+        }
+        let copy = |file: &tempfile::NamedTempFile| {
+            MemoryManager::copy_saved_regions(&gm, file.path().to_path_buf(), &table)
+        };
+
+        // One page short, ending in the first range, and empty: refused
+        // before anything is copied.
+        for len in [6 * MIB - get_page_size(), 3 * MIB, 0] {
+            let file = snapshot_file(&[(0xab, len)]);
+            match copy(&file) {
+                Err(Error::SnapshotRead(e)) => {
+                    assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{len:#x} bytes");
+                }
+                other => panic!("file of {len:#x} bytes accepted: {other:?}"),
+            }
+            assert_eq!(gm.read_obj::<u8>(GuestAddress(0)).unwrap(), 0);
+        }
+
+        // As long as the ranges, with a hole from within the first one to the
+        // end, as a snapshot of memory the guest never used has: accepted.
+        let file = snapshot_file(&[(0xab, MIB)]);
+        file.as_file().set_len(6 * MIB).unwrap();
+        check_snapshot_file_covers_ranges(file.as_file(), &table).unwrap();
+        copy(&file).unwrap();
+        assert_eq!(gm.read_obj::<u8>(GuestAddress(MIB - 1)).unwrap(), 0xab);
+        assert_eq!(gm.read_obj::<u8>(GuestAddress(MIB)).unwrap(), 0);
+        assert_eq!(gm.read_obj::<u8>(GuestAddress(20 * MIB - 1)).unwrap(), 0);
     }
 
     #[test]
