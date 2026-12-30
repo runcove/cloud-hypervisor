@@ -180,13 +180,13 @@ is turned back on, so the page cache can then hold hole pages too.
 
 In all three modes a fault also brings in the pages around it that were not
 brought in before, within its 64 KiB block of the saved memory range, each as
-the VM's own copy. The faulting page is always resolved first. A fault on snapshot data
-brings in only data and a fault in a hole only hole pages. A page the guest
-discarded after it was brought in is left alone. One discarded before that is
-like any other page not brought in yet, and a fault near it can bring it in.
-With `ondemand` and `ondemand_no_background_fetch_pages`, a fault in a hole
-brings in its own page only. Memory backed by huge pages is faulted in one huge
-page at a time.
+the VM's own copy. The faulting page is always resolved first. A fault on
+snapshot data brings in only data and a fault in a hole only hole pages. A
+page the guest discarded after it was brought in is left alone. One discarded
+before that is like any other page not brought in yet, and a fault near it can
+bring it in. With `ondemand` and `ondemand_no_background_fetch_pages`, a fault
+in a hole brings in its own page only. Memory backed by huge pages is faulted
+in one huge page at a time.
 
 If the page source fails during the restore, the guest memory that was not
 restored yet is poisoned so that the guest cannot use it.
@@ -328,13 +328,14 @@ Current constraints for `memory_restore_mode=copyonwrite`:
 With `memory_restore_mode=copyonaccess`, restore uses `userfaultfd` exactly as
 `ondemand` does, but never copies the rest of the snapshot in the background:
 a page is copied into the VM's own memory only when the guest (or a device, or
-KVM on its behalf) first accesses it or a page in the same 64 KiB block, for the
-VM's whole lifetime. VMs restored from the same snapshot therefore share no
-guest memory page, unlike `copyonwrite`, while each VM uses host memory only for
-the pages it touched and those around them. This works with `shared=on` memory as well as private memory. The one
-exception is a memory zone with `file=` that the restored VMs reuse: each VM
-maps that same backing file, so with `shared=on` the zone's memory is shared
-between them, and a write by one VM is visible to the others.
+KVM on its behalf) first accesses it or a page in the same 64 KiB block, for
+the VM's whole lifetime. VMs restored from the same snapshot therefore share
+no guest memory page, unlike `copyonwrite`, while each VM uses host memory
+only for the pages it touched and those around them. This works with
+`shared=on` memory as well as private memory. The one exception is a memory
+zone with `file=` that the restored VMs reuse: each VM maps that same backing
+file, so with `shared=on` the zone's memory is shared between them, and a
+write by one VM is visible to the others.
 
 `ondemand_no_background_fetch_pages` also skips the background copy. The
 differences are the ones below that keep pages private (a discarded page gets
