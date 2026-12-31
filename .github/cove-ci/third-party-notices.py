@@ -183,6 +183,13 @@ BUNDLED_NOTICES = {
 # RUST_LICENCES are the texts that page refers to by name for std's own tree.
 RUST_COPYRIGHT = "COPYRIGHT-library.html"
 RUST_LICENCES = ("Apache-2.0", "MIT", "BSD-2-Clause", "Unicode-3.0")
+# Exceptions that page may name, each only as "<licence> WITH <exception>": an
+# exception is no licence of its own, so its text (the toolchain's own
+# licenses/<exception>.txt) goes in beside its licence's, and only when the page
+# names the pair. nightly-2026-11-09's page is the first the builds met that
+# does (nightly-2026-07-09's in-tree part names none); its LLVM-exception.txt is
+# byte for byte SPDX's text (spdx/license-list-data, text/LLVM-exception.txt).
+RUST_EXCEPTIONS = {"LLVM-exception": "Apache-2.0"}
 # From the zig the build links with (cargo-zigbuild): the musl C library, and
 # zig's compiler runtime and LLVM's unwinder, which a static link may pull in.
 ZIG_FILES = (("lib/libc/musl/COPYRIGHT", "musl libc (the C library the static binaries are linked with)"),
@@ -492,6 +499,23 @@ def html_text(page):
     return clean("\n".join(line.rstrip() for line in parser.lines)), sorted(parser.unknown)
 
 
+def rust_licences(text):
+    """What the copyright page `text` names for std's own tree: (the exceptions
+    whose texts go in beside RUST_LICENCES', the names whose text is not
+    carried, whether it named any licence). An exception counts only where it
+    follows `WITH` after its own licence; anywhere else it is a name not carried."""
+    in_tree = text.partition("## In-tree files")[2].partition("## Out-of-tree dependencies")[0]
+    lines = " ; ".join(re.findall(r"^License: (.*)$", in_tree, re.M))
+    exceptions = []
+    for exception, licence in sorted(RUST_EXCEPTIONS.items()):
+        pair = rf"(?<![A-Za-z0-9.+-]){re.escape(licence)} WITH {re.escape(exception)}(?![A-Za-z0-9.+-])"
+        lines, found = re.subn(pair, licence, lines)
+        if found:
+            exceptions.append(exception)
+    named = set(re.findall(r"[A-Za-z0-9.+-]+", lines))
+    return exceptions, sorted(named - {"AND", "OR", "WITH"} - set(RUST_LICENCES)), bool(named)
+
+
 def origin(source):
     if source.startswith("registry+https://github.com/rust-lang/crates.io-index"):
         return "crates.io"
@@ -513,6 +537,7 @@ def build(about, src, rust_doc, rustc_version, zig_dir, zig_version):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}", value or ""):
             problems.append(f"the {label} version {value!r} is not one plain line")
     toolchain = []    # (heading, text)
+    exceptions = []
     page = read_inside(rust_doc, RUST_COPYRIGHT, problems, f"the Rust toolchain's {RUST_COPYRIGHT}")
     if page is not None:
         text, unknown = html_text(page)
@@ -521,9 +546,7 @@ def build(about, src, rust_doc, rustc_version, zig_dir, zig_version):
                             "does not know how to turn into text")
         if "Copyright notices for The Rust Standard Library" not in text:
             problems.append(f"the Rust toolchain's {RUST_COPYRIGHT} is not the standard library's copyright page")
-        in_tree = text.partition("## In-tree files")[2].partition("## Out-of-tree dependencies")[0]
-        named = set(re.findall(r"[A-Za-z0-9.+-]+", " ".join(re.findall(r"^License: (.*)$", in_tree, re.M))))
-        unlisted = sorted(named - {"AND", "OR", "WITH"} - set(RUST_LICENCES))
+        exceptions, unlisted, named = rust_licences(text)
         if unlisted or not named:
             problems.append(f"the Rust standard library's own tree names the licences {unlisted or 'none'}, "
                             f"whose text RUST_LICENCES in third-party-notices.py does not carry")
@@ -531,6 +554,10 @@ def build(about, src, rust_doc, rustc_version, zig_dir, zig_version):
     for lid in RUST_LICENCES:
         body = read_inside(rust_doc, f"licenses/{lid}.txt", problems, f"the Rust toolchain's licenses/{lid}.txt")
         toolchain.append((f"Rust standard library ({rustc_version}): licenses/{lid}.txt", body))
+    for lid in exceptions:
+        body = read_inside(rust_doc, f"licenses/{lid}.txt", problems, f"the Rust toolchain's licenses/{lid}.txt")
+        toolchain.append((f"Rust standard library ({rustc_version}): licenses/{lid}.txt (an exception to "
+                          f"{RUST_EXCEPTIONS[lid]}, whose text is above)", body))
     for rel, label in ZIG_FILES:
         body = read_inside(zig_dir, rel, problems, f"zig's {rel}")
         toolchain.append((f"{label}, from zig {zig_version}: {rel}", body))
