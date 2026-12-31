@@ -6549,29 +6549,91 @@ fn create_s5_sleep_state(sink: &mut dyn acpi_tables::AmlSink) {
     .to_aml_bytes(sink);
 }
 
-impl Pausable for DeviceManager {
-    fn pause(&mut self) -> result::Result<(), MigratableError> {
-        for (_, device_node) in self.device_tree.lock().unwrap().iter() {
-            if let Some(migratable) = &device_node.migratable {
-                match migratable.lock().unwrap().pause() {
-                    Ok(()) => {}
-                    Err(MigratableError::DeviceDisconnected(id)) => {
-                        warn!("Skipping pause for disconnected device {id}");
-                    }
-                    Err(e) => return Err(e),
-                }
+/// A device of the device tree, with its name.
+type NamedDevice<'a> = (&'a String, &'a Arc<Mutex<dyn Migratable>>);
+
+/// Pauses `devices` in their order and returns the ones it paused.
+///
+/// If a device fails to pause, the devices are resumed as
+/// [`undo_device_pause`] describes, and the error of that device is returned.
+fn pause_devices<'a>(
+    devices: impl Iterator<Item = NamedDevice<'a>>,
+) -> result::Result<Vec<NamedDevice<'a>>, MigratableError> {
+    let mut paused = Vec::new();
+    for (id, device) in devices {
+        let result = device.lock().unwrap().pause();
+        match result {
+            Ok(()) => paused.push((id, device)),
+            Err(MigratableError::DeviceDisconnected(id)) => {
+                warn!("Skipping pause for disconnected device {id}");
+            }
+            Err(e) => {
+                // It may have stopped in part, so it is resumed as well.
+                paused.push((id, device));
+                return Err(undo_device_pause(&paused, e));
             }
         }
+    }
+    Ok(paused)
+}
+
+/// Resumes the `paused` devices after a pause failed with `cause`, the last
+/// one first.
+///
+/// A device that fails to resume does not keep the others from being resumed.
+/// Returns `cause`, or [`MigratableError::PauseNotUndone`] if a device could
+/// not be resumed.
+fn undo_device_pause(paused: &[NamedDevice<'_>], cause: MigratableError) -> MigratableError {
+    let mut failed = Vec::new();
+    for (id, device) in paused.iter().rev() {
+        let result = device.lock().unwrap().resume();
+        match result {
+            Ok(()) => {}
+            Err(MigratableError::DeviceDisconnected(id)) => {
+                warn!("Skipping resume for disconnected device {id}");
+            }
+            Err(e) => {
+                error!("Failed to resume device {id} after a failed pause: {e:?}");
+                failed.push(format!("{id}: {e}"));
+            }
+        }
+    }
+
+    if failed.is_empty() {
+        cause
+    } else {
+        MigratableError::PauseNotUndone {
+            source: Box::new(cause),
+            undo: failed.join(", "),
+        }
+    }
+}
+
+impl Pausable for DeviceManager {
+    /// Pauses all devices, or none: if one of them fails to pause, those
+    /// already paused are resumed.
+    fn pause(&mut self) -> result::Result<(), MigratableError> {
+        let device_tree = self.device_tree.lock().unwrap();
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+        let paused = pause_devices(
+            device_tree
+                .iter()
+                .filter_map(|(id, node)| Some((id, node.migratable.as_ref()?))),
+        )?;
         // On AArch64, the pause of device manager needs to trigger
         // a "pause" of GIC, which will flush the GIC pending tables
         // and ITS tables to guest RAM.
         #[cfg(target_arch = "aarch64")]
         {
-            self.get_interrupt_controller()
+            let result = self
+                .get_interrupt_controller()
                 .unwrap()
                 .lock()
                 .unwrap()
-                .pause()?;
+                .pause();
+            if let Err(e) = result {
+                return Err(undo_device_pause(&paused, e));
+            }
         };
 
         Ok(())
@@ -6922,6 +6984,115 @@ mod tests {
     }
 
     use super::*;
+
+    /// Logs its calls and fails the named ones.
+    struct FakeDevice {
+        name: &'static str,
+        fails: &'static [&'static str],
+        disconnected: bool,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeDevice {
+        fn call(&self, what: &'static str) -> anyhow::Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{what} {}", self.name));
+            if self.fails.contains(&what) {
+                Err(anyhow::anyhow!("{} does not {what}", self.name))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Pausable for FakeDevice {
+        fn pause(&mut self) -> result::Result<(), MigratableError> {
+            if self.disconnected {
+                return Err(MigratableError::DeviceDisconnected(self.name.to_string()));
+            }
+            self.call("pause").map_err(MigratableError::Pause)
+        }
+
+        fn resume(&mut self) -> result::Result<(), MigratableError> {
+            self.call("resume").map_err(MigratableError::Resume)
+        }
+    }
+    impl Snapshottable for FakeDevice {}
+    impl Transportable for FakeDevice {}
+    impl Migratable for FakeDevice {}
+
+    type FakeDevices = Vec<(String, Arc<Mutex<dyn Migratable>>)>;
+
+    /// Devices in this order; each with the calls that fail.
+    fn fake_devices(
+        devices: &[(&'static str, &'static [&'static str])],
+    ) -> (FakeDevices, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let devices = devices
+            .iter()
+            .map(|&(name, fails)| {
+                let device: Arc<Mutex<dyn Migratable>> = Arc::new(Mutex::new(FakeDevice {
+                    name,
+                    fails,
+                    disconnected: fails.contains(&"disconnected"),
+                    calls: Arc::clone(&calls),
+                }));
+                (name.to_string(), device)
+            })
+            .collect();
+        (devices, calls)
+    }
+
+    #[test]
+    fn failed_device_pause_resumes_the_paused_ones() {
+        let (devices, calls) =
+            fake_devices(&[("a", &[]), ("b", &[]), ("c", &["pause"]), ("d", &[])]);
+        let Err(e) = pause_devices(devices.iter().map(|(id, d)| (id, d))) else {
+            panic!("the pause of c was not reported");
+        };
+        assert!(matches!(&e, MigratableError::Pause(e) if e.to_string() == "c does not pause"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "pause a", "pause b", "pause c", "resume c", "resume b", "resume a"
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_device_pause_reports_what_does_not_resume() {
+        let (devices, calls) = fake_devices(&[("a", &[]), ("b", &["resume"]), ("c", &["pause"])]);
+        let Err(MigratableError::PauseNotUndone { source, undo }) =
+            pause_devices(devices.iter().map(|(id, d)| (id, d)))
+        else {
+            panic!("the failed resume of b was not reported");
+        };
+        assert!(
+            matches!(*source, MigratableError::Pause(e) if e.to_string() == "c does not pause")
+        );
+        assert!(undo.starts_with("b: "), "{undo}");
+        // a is resumed although b failed.
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "pause a", "pause b", "pause c", "resume c", "resume b", "resume a"
+            ]
+        );
+    }
+
+    #[test]
+    fn device_pause_skips_disconnected_devices() {
+        let (devices, calls) = fake_devices(&[("a", &[]), ("b", &["disconnected"]), ("c", &[])]);
+        let paused: Vec<_> = pause_devices(devices.iter().map(|(id, d)| (id, d)))
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(paused, ["a", "c"]);
+        assert_eq!(*calls.lock().unwrap(), ["pause a", "pause c"]);
+    }
 
     fn restore_tree(virtio_ids: &[&str], other_ids: &[&str]) -> DeviceTree {
         let mut tree = DeviceTree::new();

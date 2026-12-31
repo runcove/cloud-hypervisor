@@ -68,6 +68,15 @@ pub enum MigratableError {
     #[error("Failed to resume migratable component")]
     Resume(#[source] anyhow::Error),
 
+    /// A pause failed, and the parts it had already stopped could not all be
+    /// resumed.
+    #[error("Failed to pause, and could not resume what was already paused ({undo})")]
+    PauseNotUndone {
+        #[source]
+        source: Box<MigratableError>,
+        undo: String,
+    },
+
     #[error("Failed to snapshot migratable component")]
     Snapshot(#[source] anyhow::Error),
 
