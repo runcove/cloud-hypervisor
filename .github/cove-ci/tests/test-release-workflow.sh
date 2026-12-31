@@ -13,6 +13,11 @@
 # step's own refusal text, so a step that stops earlier (a missing helper, a
 # failed fetch) is not counted as a refusal.
 #
+# The release job's notes step is run the same way, against tags made in that
+# temp repo: the notes are the tag's message without its title line and
+# signature block, then the attestation line, whatever the message holds, and
+# the Create the Release step hands them to gh as a file.
+#
 # Usage: bash .github/cove-ci/tests/test-release-workflow.sh   (exit 0: all passed)
 set -uo pipefail
 export LC_ALL=C
@@ -31,8 +36,8 @@ ok() { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { failed=$((failed + 1)); echo "FAIL $1"; shift; printf '     %s\n' "$@"; }
 
 # --- static checks -----------------------------------------------------------
-STEP="$T/step.sh"
-if out=$(python3 -I - "$WF" "$STEP" <<'EOF' 2>&1
+STEP="$T/step.sh" NOTES_STEP="$T/notes-step.sh" CREATE_STEP="$T/create-step.sh"
+if out=$(python3 -I - "$WF" "$STEP" "$NOTES_STEP" "$CREATE_STEP" <<'EOF' 2>&1
 import re, sys, yaml
 wf = yaml.safe_load(open(sys.argv[1]))
 on = wf.get("on", wf.get(True))
@@ -75,6 +80,22 @@ else:
             errs.append(f"unpinned call: {c.strip()}")
         if "--format json" not in c and not ("--source-digest" in c and "--signer-digest" in c):
             errs.append(f"call without both digests: {c.strip()}")
+steps = wf["jobs"]["release"]["steps"]
+names = [s.get("name") for s in steps]
+notes = [s for s in steps if s.get("name") == "Write the Release's notes from the tag's message"]
+create = [s for s in steps if s.get("name") == "Create the Release"]
+if len(notes) != 1 or len(create) != 1:
+    errs.append("the release job lacks a single notes step or a single Create the Release step")
+else:
+    open(sys.argv[3], "w").write(notes[0]["run"])
+    open(sys.argv[4], "w").write(create[0]["run"])
+    if not (names.index("Check the tag still names the built commit") < names.index(notes[0]["name"]) < names.index("Create the Release")):
+        errs.append("the notes step is not between the tag check and Create the Release")
+    for st in (notes[0], create[0]):
+        if "${{" in st["run"]:
+            errs.append(f"step {st['name']!r} puts an expression in its script")
+    if "--notes-file" not in create[0]["run"] or re.search(r"--notes(?![-\w])", create[0]["run"]):
+        errs.append("Create the Release does not pass its notes only as --notes-file")
 text = open(sys.argv[1]).read()
 other = [l for l in text.splitlines() if "ci-test" in l and "git tag -l 'ci-test-*'" not in l and not l.lstrip().startswith("#")]
 if other:
@@ -83,11 +104,11 @@ print("\n".join(errs))
 sys.exit(1 if errs else 0)
 EOF
 ); then
-  ok "triggers are a v*-cove.* tag push and dispatch; only release writes; every verify is pinned"
+  ok "triggers are a v*-cove.* tag push and dispatch; only release writes; every verify is pinned; notes go in as a file after the tag check"
 else
   bad "static checks of cove-release.yml" "$out"
 fi
-[ -s "$STEP" ] || { echo "no step to run"; echo "passed $pass, failed $((failed + 1))"; exit 1; }
+[ -s "$STEP" ] && [ -s "$NOTES_STEP" ] && [ -s "$CREATE_STEP" ] || { echo "no step to run"; echo "passed $pass, failed $((failed + 1))"; exit 1; }
 
 # --- the step, run --------------------------------------------------------------
 # History: c0 - c1 (tag v54.1-cove.5) - c2 (cove-patches-v54.1); c3 on c1 off the
@@ -120,6 +141,10 @@ case "$1 $2" in
     shift 3; dir=''
     while [ $# -gt 0 ]; do case "$1" in --dir) dir=$2; shift 2 ;; *) shift ;; esac; done
     cp "$ASSETS"/* "$dir"/; exit 0 ;;
+  "release create")
+    shift 2; file=''
+    while [ $# -gt 0 ]; do case "$1" in --notes-file) file=$2; shift 2 ;; *) shift ;; esac; done
+    [ -n "$file" ] && cp "$file" "$NOTES_OUT"; exit 0 ;;
   "attestation verify")
     shift 3; json=false
     while [ $# -gt 0 ]; do
@@ -192,9 +217,100 @@ run_case push-shape-off-branch fail refs/tags/v54.1-cove.7      "$c3" v54.1-cove
 run_case previous-on-other-line pass refs/tags/v54.1-cove.5     "$c1" \
   $'v54.1-cove.4\nv54.1-cove.5\nv55.0-cove.2' v55.0-cove.1 v54.1-cove.5
 
+# --- the Release's notes -----------------------------------------------------
+# Tags in the temp repo, all on c2. --cleanup=verbatim keeps the message as
+# written, and a PGP block written into it is the bytes a signed tag has.
+ATT='Both binaries and the smoke checkpoint carry a build provenance attestation: gh attestation verify FILE --repo runcove/cloud-hypervisor'
+SIG='-----BEGIN PGP SIGNATURE-----
+
+iHUEABYKAB0WIQR6Z8J7wt0G/lu2PzTswYy4niAiIQUCawwvjQAKCRDswYy4niAi
+IZc7AQDoDicVZMGb7gfQbzOMcLBQiZLfJgRSAJiEn9AWfd9OIgEAhBkSX4iR1bQo
+=WCf8
+-----END PGP SIGNATURE-----'
+mktag() { printf '%s\n' "$2" > "$T/msg-$1"; g tag -a --cleanup=verbatim -F "$T/msg-$1" "$1" "${3:-$c2}"; }
+ADVISORY='Hardening: migration worker seccomp filter (low severity).
+In v55.0-cove.3 and earlier, the filter allowed any ioctl request.
+Impact: none on its own.
+
+Credit: the runcove security office.
+
+Also: the boot test gets busybox from a pinned package (CI only).'
+# shellcheck disable=SC2016  # the dollar signs are the point
+METAS='Quotes " and '"'"', a `backtick`, $(touch "$SENTINEL"), ${HOME}, $HOME, \n, \\, %s, !!
+-n
+--notes pwned
+; touch "$SENTINEL" #
+ indented	tab line'
+mktag v55.0-cove.91 "cloud-hypervisor v55.0-cove.91
+
+$ADVISORY
+$SIG"
+mktag v55.0-cove.92 "cloud-hypervisor v55.0-cove.92
+$SIG"
+mktag v55.0-cove.93 "cloud-hypervisor v55.0-cove.93
+
+$METAS
+$SIG"
+mktag v55.0-cove.94 "cloud-hypervisor v55.0-cove.94"
+g tag v55.0-cove.95 "$c2"                      # lightweight
+mktag v55.0-cove.96 "cloud-hypervisor v55.0-cove.96
+
+Advice." "$c1"                                  # names c1, not the built c2
+
+# notes_case NAME TAG BUILT_SHA EXPECTED_BODY(or the word REFUSE) [REFUSAL_TEXT]
+# Runs the notes step for TAG, then compares release-notes.md with EXPECTED_BODY,
+# a blank line and the attestation line (or the attestation line alone when
+# EXPECTED_BODY is empty). A refused case must say REFUSAL_TEXT and leave no
+# notes file.
+notes_case() {
+  local name=$1 tag=$2 sha=$3 want=$4 said=${5:-} d="$T/notes-$1" rc=0
+  mkdir -p "$d/rt"
+  (cd "$d" && env PATH="$T/bin:$PATH" SENTINEL="$d/pwned" TAG="$tag" FORK_SHA="$sha" \
+    GITHUB_REPOSITORY=runcove/cloud-hypervisor RUNNER_TEMP="$d/rt" bash -e "$NOTES_STEP") > "$d/out" 2>&1 || rc=$?
+  local expect="$d/expect" why=''
+  if [ "$want" = REFUSE ]; then
+    [ "$rc" != 0 ] || why="the step passed"
+    [ ! -e "$d/rt/release-notes.md" ] || why="${why:+$why; }it left a notes file"
+    grep -qF "$said" "$d/out" || why="${why:+$why; }it did not say: $said"
+  else
+    if [ -n "$want" ]; then printf '%s\n\n%s\n' "$want" "$ATT" > "$expect"; else printf '%s\n' "$ATT" > "$expect"; fi
+    [ "$rc" = 0 ] || why="rc $rc"
+    cmp -s "$expect" "$d/rt/release-notes.md" || why="${why:+$why; }notes differ from the expected text"
+  fi
+  [ ! -e "$d/pwned" ] || why="${why:+$why; }the tag text ran a command"
+  if [ -z "$why" ]; then
+    ok "notes $name"
+  else
+    bad "notes $name: $why" "$(tail -n 5 "$d/out")" "$(cat "$d/rt/release-notes.md" 2>/dev/null | head -n 20)"
+  fi
+}
+
+notes_case advisory-body        v55.0-cove.91 "$c2" "$ADVISORY"
+notes_case empty-body           v55.0-cove.94 "$c2" ''
+notes_case metacharacters       v55.0-cove.93 "$c2" "$METAS"
+# The title line and the signature block are not in the notes, whatever the body.
+notes_case signature-title-gone v55.0-cove.92 "$c2" ''
+notes_case lightweight-tag      v55.0-cove.95 "$c2" REFUSE "is not an annotated tag"
+notes_case tag-names-other-commit v55.0-cove.96 "$c2" REFUSE "now names $c1, but $c2 was built"
+
+# The Create the Release step hands gh the notes as a file, and the file
+# is what the notes step wrote for a tag whose text is all metacharacters.
+d="$T/create"; mkdir -p "$d/out" "$d/smoke"
+for f in SHA256SUMS cloud-hypervisor-static-x86_64 cloud-hypervisor-static-aarch64 BUILDINFO THIRD-PARTY-NOTICES.txt; do : > "$d/out/$f"; done
+: > "$d/smoke/ch-smoke-checkpoint.tar.gz"; : > "$d/smoke/ch-smoke-checkpoint.tar.gz.sha256"
+rc=0
+(cd "$d/out" && env PATH="$T/bin:$PATH" GH_LOG="$d/gh.log" NOTES_OUT="$d/gh-notes" GH_TOKEN=x GH_REPO=runcove/cloud-hypervisor \
+  TAG=v55.0-cove.93 RUNNER_TEMP="$T/notes-metacharacters/rt" bash -e "$CREATE_STEP") > "$d/out.log" 2>&1 || rc=$?
+if [ "$rc" = 0 ] && cmp -s "$T/notes-metacharacters/rt/release-notes.md" "$d/gh-notes" \
+   && grep -q -- '--verify-tag' "$d/gh.log" && ! grep -qF 'touch' "$d/gh.log"; then
+  ok "Create the Release passes the notes as --notes-file, and no tag text is on gh's command line"
+else
+  bad "Create the Release's notes" "rc $rc" "$(cat "$d/gh.log" 2>/dev/null)" "$(tail -n 5 "$d/out.log")"
+fi
+
 # The count of cases this file runs. A case deleted (or added without raising
 # this) makes the run fail, so a missing case cannot go unnoticed.
-EXPECTED_CASES=12
+EXPECTED_CASES=19
 ran=$((pass + failed))
 echo "passed $pass, failed $failed (ran $ran of $EXPECTED_CASES expected cases)"
 if [ "$ran" -ne "$EXPECTED_CASES" ]; then
