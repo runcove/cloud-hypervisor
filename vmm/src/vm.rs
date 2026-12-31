@@ -661,6 +661,9 @@ pub struct Vm {
     // The hypervisor abstracted virtual machine.
     vm: Arc<dyn hypervisor::Vm>,
     saved_clock: Option<SavedClock>,
+    // Set when a pause failed and could not be undone: some devices may still
+    // run although the state is `Paused`.
+    pause_incomplete: bool,
     #[cfg(not(target_arch = "riscv64"))]
     numa_nodes: NumaNodes,
     stop_on_boot: bool,
@@ -840,6 +843,7 @@ impl Vm {
             memory_manager,
             vm,
             saved_clock,
+            pause_incomplete: false,
             #[cfg(not(target_arch = "riscv64"))]
             numa_nodes,
             stop_on_boot,
@@ -3068,6 +3072,9 @@ impl Vm {
     /// advised and skipped.
     pub fn page_out(&self) -> Result<PageOutReport> {
         ensure_paused(self.get_state())?;
+        if self.pause_incomplete {
+            return Err(Error::VmNotPaused);
+        }
         self.memory_manager
             .lock()
             .unwrap()
@@ -3085,7 +3092,68 @@ fn ensure_paused(state: VmState) -> Result<()> {
     }
 }
 
+impl Vm {
+    /// Stops the vCPUs, then the devices. If a step fails, `Vm::pause` undoes
+    /// it.
+    fn stop_vcpus_and_devices(&mut self) -> result::Result<(), MigratableError> {
+        // A clock captured by an earlier pause must not be restored when this
+        // one fails before it captures its own.
+        self.saved_clock = None;
+
+        self.cpu_manager.lock().unwrap().pause()?;
+
+        // Capture the guest clock now that the vCPUs are quiesced.
+        self.saved_clock = self.capture_guest_clock()?;
+
+        // Resumes the devices itself if one of them fails.
+        self.device_manager.lock().unwrap().pause()?;
+
+        let result = self
+            .vm
+            .pause()
+            .context("Could not pause the VM")
+            .map_err(MigratableError::Pause);
+        if let Err(cause) = result {
+            return Err(match self.device_manager.lock().unwrap().resume() {
+                Ok(()) => cause,
+                Err(e) => MigratableError::PauseNotUndone {
+                    source: Box::new(cause),
+                    undo: e.to_string(),
+                },
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Lets the vCPUs run again after a pause failed with `cause` and the
+    /// devices were resumed.
+    fn undo_vcpu_pause(&mut self, cause: MigratableError) -> MigratableError {
+        if matches!(cause, MigratableError::PauseNotUndone { .. }) {
+            return cause;
+        }
+
+        let result = self
+            .restore_guest_clock()
+            .and_then(|()| self.cpu_manager.lock().unwrap().resume());
+        match result {
+            Ok(()) => cause,
+            Err(e) => MigratableError::PauseNotUndone {
+                source: Box::new(cause),
+                undo: e.to_string(),
+            },
+        }
+    }
+}
+
 impl Pausable for Vm {
+    /// Pauses the VM. If that fails, the guest goes on running and the state
+    /// stays `Running`.
+    ///
+    /// Only if the parts already stopped can't be resumed either, the error is
+    /// [`MigratableError::PauseNotUndone`]: the vCPUs then stay stopped and
+    /// the state is `Paused`, so that a later resume can start the VM. Until
+    /// then it can't be snapshotted.
     fn pause(&mut self) -> result::Result<(), MigratableError> {
         event!("vm", "pausing");
         let new_state = VmState::Paused;
@@ -3099,17 +3167,17 @@ impl Pausable for Vm {
             MigratableError::Pause(anyhow!("Error activating pending virtio devices: {e:?}"))
         })?;
 
-        self.cpu_manager.lock().unwrap().pause()?;
-
-        // Capture the guest clock now that the vCPUs are quiesced.
-        self.saved_clock = self.capture_guest_clock()?;
-
-        self.device_manager.lock().unwrap().pause()?;
-
-        self.vm
-            .pause()
-            .context("Could not pause the VM")
-            .map_err(MigratableError::Pause)?;
+        if let Err(e) = self.stop_vcpus_and_devices() {
+            let e = self.undo_vcpu_pause(e);
+            if matches!(e, MigratableError::PauseNotUndone { .. }) {
+                error!("The VM stays paused after a failed pause: {e:?}");
+                self.pause_incomplete = true;
+                self.state = new_state;
+            } else {
+                warn!("Pausing the VM failed, it goes on running: {e:?}");
+            }
+            return Err(e);
+        }
 
         self.state = new_state;
 
@@ -3141,6 +3209,7 @@ impl Pausable for Vm {
 
         // And we're back to the Running state.
         self.state = new_state;
+        self.pause_incomplete = false;
         event!("vm", "resumed");
         Ok(())
     }
@@ -3177,6 +3246,11 @@ impl Snapshottable for Vm {
         if self.get_state() != VmState::Paused {
             return Err(MigratableError::Snapshot(anyhow!(
                 "Trying to snapshot while VM is running"
+            )));
+        }
+        if self.pause_incomplete {
+            return Err(MigratableError::Snapshot(anyhow!(
+                "Trying to snapshot after a failed pause, resume the VM first"
             )));
         }
 
@@ -3433,6 +3507,11 @@ impl GuestDebuggable for Vm {
                     "Trying to coredump while VM is not running or paused"
                 )));
             }
+        }
+        if self.pause_incomplete {
+            return Err(GuestDebuggableError::Coredump(anyhow!(
+                "Trying to coredump after a failed pause, resume the VM first"
+            )));
         }
 
         let coredump_state = self.get_dump_state(destination_url)?;
