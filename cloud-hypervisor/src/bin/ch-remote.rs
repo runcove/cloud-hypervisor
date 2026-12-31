@@ -1200,7 +1200,9 @@ mod tests {
             (
                 vec!["snapshot", "file:///tmp/snapshot"],
                 "PUT /api/v1/vm.snapshot HTTP/1.1",
-                Some(serde_json::json!({"destination_url": "file:///tmp/snapshot"})),
+                Some(
+                    serde_json::json!({"destination_url": "file:///tmp/snapshot", "into_existing_files": false}),
+                ),
             ),
         ] {
             let cli = Cli::try_parse_from(iter::once("ch-remote").chain(args))
